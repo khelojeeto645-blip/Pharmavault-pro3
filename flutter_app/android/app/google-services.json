@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "695861637742",
+    "project_id": "pharmavault-pro",
+    "storage_bucket": "pharmavault-pro.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:695861637742:android:d9306eb5ecb19b88a1ac7f",
+        "android_client_info": {
+          "package_name": "com.himanshu.pharmavaultpro"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDbLXcvMN40Fray15vC0VCCr2mW5e9YpXo"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
