@@ -663,7 +663,8 @@ class _AppRootState extends State<AppRoot> {
       return;
     }
 
-    final note = [..._notes, ..._papers].where((n) => n.id == noteId).firstOrNull;
+    final matches = [..._notes, ..._papers].where((n) => n.id == noteId).toList();
+    final note = matches.isNotEmpty ? matches.first : null;
     if (note != null) {
       try {
         if (note.pdfPath.isNotEmpty && File(note.pdfPath).existsSync()) {

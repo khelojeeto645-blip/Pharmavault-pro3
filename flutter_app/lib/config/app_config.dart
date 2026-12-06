@@ -10,7 +10,7 @@ class AppConfig {
   static const int quizCorrectRewardCoins = 10;
 
   static const String workerBaseUrl = 'https://api.pharmavault.workers.dev';
-  static const String razorpayKeyId = 'rzp_test_U8f7SmlpcV3X2t';
+  static const String razorpayKeyId = 'rzp_live_U8jxnj2WLov00v';
 
   // Google AdMob IDs
   static const String admobAppId = 'ca-app-pub-3133400112547652~9298226231';
