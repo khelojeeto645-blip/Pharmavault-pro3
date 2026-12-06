@@ -1,6 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:syncfusion_flutter_pdfviewer/pdfviewer.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -130,6 +135,46 @@ class _PharmaVaultProAppState extends State<PharmaVaultProApp> {
   }
 }
 
+
+// ============================================================================
+// PRIVATE HIDDEN OFFLINE VAULT (.pvault inside app-only internal storage)
+// ============================================================================
+class PrivateOfflineVault {
+  static const List<int> _vaultKey = [0x50, 0x68, 0x61, 0x72, 0x6D, 0x61, 0x56, 0x39, 0x39, 0x21];
+
+  static Uint8List _xorTransform(Uint8List data) {
+    final out = Uint8List(data.length);
+    for (int i = 0; i < data.length; i++) {
+      out[i] = data[i] ^ _vaultKey[i % _vaultKey.length];
+    }
+    return out;
+  }
+
+  static Future<File> _vaultFile(String noteId) async {
+    final dir = await getApplicationDocumentsDirectory();
+    final folder = Directory('${dir.path}/hidden_pvault');
+    if (!await folder.exists()) await folder.create(recursive: true);
+    return File('${folder.path}/$noteId.pvault');
+  }
+
+  static Future<void> saveEncryptedBytes(String noteId, Uint8List pdfBytes) async {
+    final file = await _vaultFile(noteId);
+    await file.writeAsBytes(_xorTransform(pdfBytes), flush: true);
+  }
+
+  static Future<Uint8List?> readDecryptedBytes(String noteId) async {
+    final file = await _vaultFile(noteId);
+    if (!await file.exists()) return null;
+    final enc = await file.readAsBytes();
+    return _xorTransform(enc);
+  }
+
+  static Future<void> deleteEncrypted(String noteId) async {
+    final file = await _vaultFile(noteId);
+    if (await file.exists()) await file.delete();
+  }
+}
+
 // ============================================================================
 // DATA MODELS
 // ============================================================================
@@ -144,6 +189,8 @@ class VaultNote {
   final int priceInr;
   final int coinCost;
   final String pdfFileName;
+  final String pdfPath;
+  final String pdfUrl;
   final List<String> pages;
 
   VaultNote({
@@ -157,6 +204,8 @@ class VaultNote {
     required this.priceInr,
     required this.coinCost,
     this.pdfFileName = '',
+    this.pdfPath = '',
+    this.pdfUrl = '',
     required this.pages,
   });
 }
@@ -453,23 +502,45 @@ class _AppRootState extends State<AppRoot> {
     );
   }
 
-  void _toggleOffline(String noteId) {
+  Future<void> _toggleOffline(String noteId) async {
     playTapFeedback();
-    setState(() {
-      if (_offlineIds.contains(noteId)) {
-        _offlineIds.remove(noteId);
-      } else {
-        _offlineIds.add(noteId);
+    if (_offlineIds.contains(noteId)) {
+      await PrivateOfflineVault.deleteEncrypted(noteId);
+      setState(() => _offlineIds.remove(noteId));
+      await _saveSession();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Removed from Hidden Offline Vault')),
+        );
       }
-    });
-    _saveSession();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(_offlineIds.contains(noteId)
-            ? 'Saved to AES-256 Encrypted Private Vault'
-            : 'Removed from Offline Vault'),
-      ),
-    );
+      return;
+    }
+
+    final note = [..._notes, ..._papers].where((n) => n.id == noteId).firstOrNull;
+    if (note != null) {
+      try {
+        if (note.pdfPath.isNotEmpty && File(note.pdfPath).existsSync()) {
+          final bytes = await File(note.pdfPath).readAsBytes();
+          await PrivateOfflineVault.saveEncryptedBytes(noteId, bytes);
+        } else if (note.pdfUrl.isNotEmpty) {
+          final client = HttpClient();
+          final req = await client.getUrl(Uri.parse(note.pdfUrl));
+          final res = await req.close();
+          final builder = BytesBuilder(copy: false);
+          await for (final chunk in res) {
+            builder.add(chunk);
+          }
+          await PrivateOfflineVault.saveEncryptedBytes(noteId, builder.takeBytes());
+        }
+      } catch (_) {}
+    }
+    setState(() => _offlineIds.add(noteId));
+    await _saveSession();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Saved privately inside App (Hidden from File Manager)')),
+      );
+    }
   }
 
   @override
@@ -533,6 +604,7 @@ class _AppRootState extends State<AppRoot> {
                 'priceInr': note.priceInr,
                 'coinCost': note.coinCost,
                 'pdfFileName': note.pdfFileName,
+                'pdfUrl': note.pdfUrl,
                 'createdAt': DateTime.now().toIso8601String(),
               });
             } catch (_) {}
@@ -1333,16 +1405,29 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
                         child: Text('₹${note.priceInr} / ${note.coinCost} 🪙', style: const TextStyle(fontSize: 12)),
                       ),
                     ] else ...[
-                      OutlinedButton.icon(
-                        onPressed: () => widget.onToggleOffline(note.id),
-                        icon: Icon(offline ? Icons.offline_pin : Icons.download_outlined, size: 16),
-                        label: Text(offline ? 'Offline Saved' : 'Save Offline', style: const TextStyle(fontSize: 12)),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton(
-                        style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
-                        onPressed: () => _openReader(note, previewOnly: false),
-                        child: const Text('Open Reader', style: TextStyle(fontSize: 12)),
+                      Flexible(
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          alignment: WrapAlignment.end,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: () => widget.onToggleOffline(note.id),
+                              icon: Icon(offline ? Icons.offline_pin : Icons.bookmark_add_outlined, size: 15),
+                              label: Text(offline ? 'Offline' : 'Save App', style: const TextStyle(fontSize: 11)),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: () => _downloadToPhoneDownloads(note),
+                              icon: const Icon(Icons.file_download_outlined, size: 15),
+                              label: const Text('Downloads', style: TextStyle(fontSize: 11)),
+                            ),
+                            FilledButton(
+                              style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
+                              onPressed: () => _openReader(note, previewOnly: false),
+                              child: const Text('Open PDF', style: TextStyle(fontSize: 11)),
+                            ),
+                          ],
+                        ),
                       ),
                     ],
                   ],
@@ -1451,6 +1536,54 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
     );
   }
 
+  Future<void> _downloadToPhoneDownloads(VaultNote note) async {
+    playTapFeedback();
+    try {
+      Uint8List? pdfBytes = await PrivateOfflineVault.readDecryptedBytes(note.id);
+      if (pdfBytes == null && note.pdfPath.isNotEmpty && File(note.pdfPath).existsSync()) {
+        pdfBytes = await File(note.pdfPath).readAsBytes();
+      }
+      if (pdfBytes == null && note.pdfUrl.isNotEmpty) {
+        final client = HttpClient();
+        final req = await client.getUrl(Uri.parse(note.pdfUrl));
+        final res = await req.close();
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in res) {
+          builder.add(chunk);
+        }
+        pdfBytes = builder.takeBytes();
+      }
+      if (pdfBytes == null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('PDF file not uploaded yet for this unit.')),
+          );
+        }
+        return;
+      }
+
+      final safeName = note.title.replaceAll(RegExp(r'[^a-zA-Z0-9_-]+'), '_');
+      Directory targetDir = Directory('/storage/emulated/0/Download');
+      if (!await targetDir.exists()) {
+        targetDir = (await getExternalStorageDirectory()) ?? await getApplicationDocumentsDirectory();
+      }
+      final outFile = File('${targetDir.path}/PharmaVault_$safeName.pdf');
+      await outFile.writeAsBytes(pdfBytes, flush: true);
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Saved to Downloads: PharmaVault_$safeName.pdf')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not save to Downloads: $e')),
+        );
+      }
+    }
+  }
+
   void _openReader(VaultNote note, {required bool previewOnly}) {
     playTapFeedback();
     Navigator.push(
@@ -1539,10 +1672,31 @@ class SecurePdfReaderScreen extends StatefulWidget {
 
 class _SecurePdfReaderScreenState extends State<SecurePdfReaderScreen> {
   int _page = 0;
+  Uint8List? _decryptedOfflineBytes;
+  bool _checkedVault = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadOfflineVault();
+  }
+
+  Future<void> _loadOfflineVault() async {
+    final bytes = await PrivateOfflineVault.readDecryptedBytes(widget.note.id);
+    if (mounted) {
+      setState(() {
+        _decryptedOfflineBytes = bytes;
+        _checkedVault = true;
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final hasLocalPdf = widget.note.pdfPath.isNotEmpty && File(widget.note.pdfPath).existsSync();
+    final hasCloudPdf = widget.note.pdfUrl.isNotEmpty;
     final maxPages = widget.previewOnly ? 1 : widget.note.pages.length;
+
     return Scaffold(
       appBar: AppBar(
         backgroundColor: AppColors.navy,
@@ -1551,38 +1705,59 @@ class _SecurePdfReaderScreenState extends State<SecurePdfReaderScreen> {
       ),
       body: Stack(
         children: [
-          Padding(
-            padding: const EdgeInsets.all(20),
-            child: Container(
+          if (!_checkedVault)
+            const Center(child: CircularProgressIndicator())
+          else if (_decryptedOfflineBytes != null)
+            SfPdfViewer.memory(
+              _decryptedOfflineBytes!,
+              canShowScrollHead: true,
+              canShowScrollStatus: true,
+            )
+          else if (hasLocalPdf)
+            SfPdfViewer.file(
+              File(widget.note.pdfPath),
+              canShowScrollHead: true,
+              canShowScrollStatus: true,
+            )
+          else if (hasCloudPdf)
+            SfPdfViewer.network(
+              widget.note.pdfUrl,
+              canShowScrollHead: true,
+              canShowScrollStatus: true,
+            )
+          else
+            Padding(
               padding: const EdgeInsets.all(20),
-              decoration: card3DDecoration(context, accent: AppColors.teal),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text('Page ${_page + 1} of $maxPages • FLAG_SECURE Protected', style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                  const Divider(height: 24),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      child: Text(widget.note.pages[_page], style: const TextStyle(fontSize: 15, height: 1.6)),
+              child: Container(
+                padding: const EdgeInsets.all(20),
+                decoration: card3DDecoration(context, accent: AppColors.teal),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text('Page ${_page + 1} of $maxPages • FLAG_SECURE Protected', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                    const Divider(height: 24),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        child: Text(widget.note.pages[_page], style: const TextStyle(fontSize: 15, height: 1.6)),
+                      ),
                     ),
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      OutlinedButton(
-                        onPressed: _page > 0 ? () { playTapFeedback(); setState(() => _page--); } : null,
-                        child: const Text('Prev'),
-                      ),
-                      OutlinedButton(
-                        onPressed: _page < maxPages - 1 ? () { playTapFeedback(); setState(() => _page++); } : null,
-                        child: const Text('Next'),
-                      ),
-                    ],
-                  ),
-                ],
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        OutlinedButton(
+                          onPressed: _page > 0 ? () { playTapFeedback(); setState(() => _page--); } : null,
+                          child: const Text('Prev'),
+                        ),
+                        OutlinedButton(
+                          onPressed: _page < maxPages - 1 ? () { playTapFeedback(); setState(() => _page++); } : null,
+                          child: const Text('Next'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
           IgnorePointer(
             child: Center(
               child: Transform.rotate(
@@ -1654,7 +1829,9 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
   late final AnimationController _fwController;
   List<_Particle> _particles = [];
   RewardedAd? _rewardedAd;
-  DateTime? _lastAdShownAt;
+
+  int _cooldownLeft = 0;
+  Timer? _cooldownTimer;
 
   void _loadAdMobRewardedAd() {
     try {
@@ -1662,11 +1839,32 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
         adUnitId: AppConfig.rewardedQuizAdUnitId,
         request: const AdRequest(),
         rewardedAdLoadCallback: RewardedAdLoadCallback(
-          onAdLoaded: (ad) => _rewardedAd = ad,
-          onAdFailedToLoad: (_) => _rewardedAd = null,
+          onAdLoaded: (ad) {
+            if (mounted) setState(() => _rewardedAd = ad);
+          },
+          onAdFailedToLoad: (_) {
+            if (mounted) setState(() => _rewardedAd = null);
+          },
         ),
       );
     } catch (_) {}
+  }
+
+  void _start40sCooldown() {
+    _cooldownTimer?.cancel();
+    setState(() => _cooldownLeft = 40);
+    _cooldownTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+      if (_cooldownLeft <= 1) {
+        t.cancel();
+        setState(() => _cooldownLeft = 0);
+      } else {
+        setState(() => _cooldownLeft--);
+      }
+    });
   }
 
   @override
@@ -1684,7 +1882,9 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
 
   @override
   void dispose() {
+    _cooldownTimer?.cancel();
     _fwController.dispose();
+    _rewardedAd?.dispose();
     super.dispose();
   }
 
@@ -1708,7 +1908,7 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
   }
 
   void _answer(int optIdx) {
-    if (_submitted) return;
+    if (_submitted || _cooldownLeft > 0) return;
     playTapFeedback();
     setState(() {
       _selected = optIdx;
@@ -1721,11 +1921,7 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
   }
 
   void _triggerRewardedQuizAd() {
-    final now = DateTime.now();
-    final canShowAdMob = _rewardedAd != null &&
-        (_lastAdShownAt == null || now.difference(_lastAdShownAt!).inSeconds >= 90);
-
-    if (canShowAdMob) {
+    if (_rewardedAd != null) {
       showDialog(
         context: context,
         barrierDismissible: false,
@@ -1734,7 +1930,7 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
           title: const Text('Correct Answer! 🎉', style: TextStyle(color: AppColors.amber, fontWeight: FontWeight.w800)),
           content: const Text(
-            'Tap below to watch a short Rewarded Ad and claim +10 Coins!',
+            'Watch the Rewarded Ad to earn +10 Coins. (Coins are added only after completing the ad.)',
             style: TextStyle(color: Colors.white70, fontSize: 13),
           ),
           actions: [
@@ -1744,11 +1940,11 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                 Navigator.pop(ctx);
                 final ad = _rewardedAd!;
                 _rewardedAd = null;
-                _lastAdShownAt = DateTime.now();
                 ad.fullScreenContentCallback = FullScreenContentCallback(
                   onAdDismissedFullScreenContent: (a) {
                     a.dispose();
                     _loadAdMobRewardedAd();
+                    _start40sCooldown();
                   },
                   onAdFailedToShowFullScreenContent: (a, _) {
                     a.dispose();
@@ -1766,80 +1962,23 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
       );
       return;
     }
-    int secondsLeft = 3;
-    Timer? timer;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) {
-          timer ??= Timer.periodic(const Duration(seconds: 1), (t) {
-            if (secondsLeft > 0) {
-              secondsLeft--;
-              if (ctx.mounted) setModalState(() {});
-            } else {
-              t.cancel();
-            }
-          });
-          return AlertDialog(
-            backgroundColor: AppColors.navy,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-            title: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text('Rewarded Ad Hook', style: TextStyle(color: AppColors.amber, fontSize: 15, fontWeight: FontWeight.w800)),
-                Text(secondsLeft > 0 ? '${secondsLeft}s' : 'Ready!', style: const TextStyle(color: Colors.white70, fontSize: 13)),
-              ],
-            ),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(colors: [AppColors.teal, AppColors.emerald]),
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: const Column(
-                    children: [
-                      Icon(Icons.workspace_premium, color: AppColors.amber, size: 42),
-                      SizedBox(height: 8),
-                      Text('Right Answer Bonus (+10 Coins)', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800)),
-                      SizedBox(height: 4),
-                      Text('Unit: ca-app-pub-XXXX/QUIZ_REWARD_10', style: TextStyle(color: Colors.white70, fontSize: 10)),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                LinearProgressIndicator(value: (3 - secondsLeft) / 3, color: AppColors.amber),
-              ],
-            ),
-            actions: [
-              FilledButton(
-                style: FilledButton.styleFrom(backgroundColor: AppColors.amber, foregroundColor: AppColors.navy),
-                onPressed: secondsLeft > 0
-                    ? null
-                    : () {
-                        timer?.cancel();
-                        playTapFeedback();
-                        Navigator.pop(ctx);
-                        widget.onEarnCoins(10);
-                      },
-                child: Text(secondsLeft > 0 ? 'Playing Ad ($secondsLeft)...' : 'Claim +10 Coins'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
+
+    // No free coins if AdMob ad hasn't loaded yet — prompt to reload ad
+    _loadAdMobRewardedAd();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppColors.navy,
+          content: Text('Ad is loading... Watch ad when ready to earn +10 Coins.'),
+        ),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final q = widget.quizzes[_idx];
     final letters = ['A', 'B', 'C', 'D'];
-    final secsSinceAd = _lastAdShownAt == null ? 999 : DateTime.now().difference(_lastAdShownAt!).inSeconds;
-    final adCooldownLeft = (90 - secsSinceAd).clamp(0, 90);
 
     return Stack(
       children: [
@@ -1865,7 +2004,9 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                       Text(q.topic, style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800)),
                       const SizedBox(height: 2),
                       Text(
-                        adCooldownLeft > 0 ? 'Ad Protection: ${adCooldownLeft}s cooldown' : 'Rewarded Ad Ready (+10 Coins)',
+                        _cooldownLeft > 0
+                            ? 'Come back in ${_cooldownLeft}s (Cooldown Active)'
+                            : (_rewardedAd != null ? 'Ad Ready • Win +10 Coins' : 'Loading AdMob Ad...'),
                         style: const TextStyle(color: Color(0xFF99F6E4), fontSize: 11),
                       ),
                     ],
@@ -1878,85 +2019,107 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                 ],
               ),
             ),
-            Container(
-              padding: const EdgeInsets.all(18),
-              decoration: card3DDecoration(context, accent: AppColors.teal),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(q.question, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, height: 1.35)),
-                  const SizedBox(height: 16),
-                  ...List.generate(q.options.length, (i) {
-                    Color border = AppColors.teal.withOpacity(0.28);
-                    Color? bg;
-                    if (_submitted) {
-                      if (i == q.correctIndex) {
-                        bg = AppColors.emerald.withOpacity(0.18);
-                        border = AppColors.emerald;
-                      } else if (i == _selected) {
-                        bg = AppColors.crimson.withOpacity(0.18);
-                        border = AppColors.crimson;
-                      }
-                    }
-                    return Container(
-                      margin: const EdgeInsets.only(bottom: 10),
-                      child: InkWell(
-                        onTap: _submitted ? null : () => _answer(i),
-                        borderRadius: BorderRadius.circular(14),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-                          decoration: BoxDecoration(
-                            color: bg,
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(color: border, width: 1.4),
-                          ),
-                          child: Row(
-                            children: [
-                              CircleAvatar(
-                                radius: 13,
-                                backgroundColor: AppColors.teal.withOpacity(0.15),
-                                child: Text(letters[i % 4], style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: AppColors.teal)),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(child: Text(q.options[i], style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600))),
-                              if (_submitted && i == q.correctIndex)
-                                const Icon(Icons.check_circle, color: AppColors.emerald, size: 20),
-                            ],
-                          ),
-                        ),
-                      ),
-                    );
-                  }),
-                  if (_submitted) ...[
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: AppColors.teal.withOpacity(0.08),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Text(q.explanation, style: const TextStyle(fontSize: 12, height: 1.4)),
-                    ),
+            if (_cooldownLeft > 0)
+              Container(
+                padding: const EdgeInsets.all(24),
+                decoration: card3DDecoration(context, accent: AppColors.amber),
+                child: Column(
+                  children: [
+                    const Icon(Icons.timer_rounded, size: 48, color: AppColors.amber),
                     const SizedBox(height: 12),
-                    FilledButton(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: AppColors.teal,
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                      ),
-                      onPressed: () {
-                        playTapFeedback();
-                        setState(() {
-                          _idx = (_idx + 1) % widget.quizzes.length;
-                          _selected = null;
-                          _submitted = false;
-                        });
-                      },
-                      child: const Text('Next Question →', style: TextStyle(fontWeight: FontWeight.w800)),
+                    Text(
+                      'Next Question in $_cooldownLeft sec',
+                      style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Please wait while the 40-second AdMob cooldown completes.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 12, color: Colors.grey),
                     ),
                   ],
-                ],
+                ),
+              )
+            else
+              Container(
+                padding: const EdgeInsets.all(18),
+                decoration: card3DDecoration(context, accent: AppColors.teal),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(q.question, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, height: 1.35)),
+                    const SizedBox(height: 16),
+                    ...List.generate(q.options.length, (i) {
+                      Color border = AppColors.teal.withOpacity(0.28);
+                      Color? bg;
+                      if (_submitted) {
+                        if (i == q.correctIndex) {
+                          bg = AppColors.emerald.withOpacity(0.18);
+                          border = AppColors.emerald;
+                        } else if (i == _selected) {
+                          bg = AppColors.crimson.withOpacity(0.18);
+                          border = AppColors.crimson;
+                        }
+                      }
+                      return Container(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        child: InkWell(
+                          onTap: _submitted ? null : () => _answer(i),
+                          borderRadius: BorderRadius.circular(14),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                            decoration: BoxDecoration(
+                              color: bg,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: border, width: 1.4),
+                            ),
+                            child: Row(
+                              children: [
+                                CircleAvatar(
+                                  radius: 13,
+                                  backgroundColor: AppColors.teal.withOpacity(0.15),
+                                  child: Text(letters[i % 4], style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: AppColors.teal)),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(child: Text(q.options[i], style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600))),
+                                if (_submitted && i == q.correctIndex)
+                                  const Icon(Icons.check_circle, color: AppColors.emerald, size: 20),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }),
+                    if (_submitted) ...[
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: AppColors.teal.withOpacity(0.08),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(q.explanation, style: const TextStyle(fontSize: 12, height: 1.4)),
+                      ),
+                      const SizedBox(height: 12),
+                      FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppColors.teal,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        ),
+                        onPressed: () {
+                          playTapFeedback();
+                          setState(() {
+                            _idx = (_idx + 1) % widget.quizzes.length;
+                            _selected = null;
+                            _submitted = false;
+                          });
+                        },
+                        child: const Text('Next Question →', style: TextStyle(fontWeight: FontWeight.w800)),
+                      ),
+                    ],
+                  ],
+                ),
               ),
-            ),
           ],
         ),
         if (_showFireworks)
@@ -2063,6 +2226,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
   String _sub = bPharmaSyllabus.first.subjects.first;
   int _unit = 1;
   String? _pickedPdfName;
+  String? _pickedPdfLocalPath;
+  bool _publishing = false;
 
   final _titleCtrl = TextEditingController();
   final _priceCtrl = TextEditingController(text: '150');
@@ -2078,9 +2243,23 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
     final res = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['pdf'],
+      withData: true,
     );
     if (res != null && res.files.isNotEmpty) {
-      setState(() => _pickedPdfName = res.files.first.name);
+      final f = res.files.first;
+      final dir = await getApplicationDocumentsDirectory();
+      final vaultDir = Directory('${dir.path}/vault_pdfs');
+      if (!await vaultDir.exists()) await vaultDir.create(recursive: true);
+      final dest = File('${vaultDir.path}/${DateTime.now().millisecondsSinceEpoch}_${f.name}');
+      if (f.bytes != null) {
+        await dest.writeAsBytes(f.bytes!, flush: true);
+      } else if (f.path != null) {
+        await File(f.path!).copy(dest.path);
+      }
+      setState(() {
+        _pickedPdfName = f.name;
+        _pickedPdfLocalPath = dest.path;
+      });
     }
   }
 
@@ -2166,16 +2345,26 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
           const SizedBox(height: 16),
           FilledButton.icon(
             style: FilledButton.styleFrom(backgroundColor: AppColors.teal, padding: const EdgeInsets.symmetric(vertical: 14)),
-            onPressed: () {
+            onPressed: _publishing ? null : () async {
               playTapFeedback();
               if (_titleCtrl.text.trim().isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Please enter Title')));
                 return;
               }
+              setState(() => _publishing = true);
+              final noteId = 'adm-${DateTime.now().millisecondsSinceEpoch}';
+              String cloudUrl = '';
+              if (_pickedPdfLocalPath != null && File(_pickedPdfLocalPath!).existsSync()) {
+                try {
+                  final ref = FirebaseStorage.instance.ref('pharmavault_pdfs/$noteId.pdf');
+                  await ref.putFile(File(_pickedPdfLocalPath!));
+                  cloudUrl = await ref.getDownloadURL();
+                } catch (_) {}
+              }
               final price = int.tryParse(_priceCtrl.text) ?? 150;
               final coins = int.tryParse(_coinCtrl.text) ?? 500;
               widget.onPublishNote(VaultNote(
-                id: 'adm-${DateTime.now().millisecondsSinceEpoch}',
+                id: noteId,
                 type: _mode,
                 semester: _sem,
                 subject: _sub,
@@ -2185,10 +2374,18 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                 priceInr: price,
                 coinCost: coins,
                 pdfFileName: _pickedPdfName ?? '',
+                pdfPath: _pickedPdfLocalPath ?? '',
+                pdfUrl: cloudUrl,
                 pages: ['Free Preview: ${_titleCtrl.text.trim()}', 'Full PDF unlocked inside PharmaVault Pro.'],
               ));
               _titleCtrl.clear();
-              setState(() => _pickedPdfName = null);
+              if (mounted) {
+                setState(() {
+                  _pickedPdfName = null;
+                  _pickedPdfLocalPath = null;
+                  _publishing = false;
+                });
+              }
             },
             icon: const Icon(Icons.cloud_upload),
             label: Text(_mode == 'paper' ? 'Publish Old Paper' : 'Publish Unit Note'),
