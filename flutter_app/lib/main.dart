@@ -1,23 +1,37 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:firebase_core/firebase_core.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:razorpay_flutter/razorpay_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
-import 'firebase_options.dart';
+import 'config/app_config.dart';
 import 'data/bpharma_syllabus.dart';
+import 'firebase_options.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   try {
     await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   } catch (_) {}
+  try {
+    await MobileAds.instance.initialize();
+  } catch (_) {}
   runApp(const PharmaVaultProApp());
 }
 
+void playTapFeedback() {
+  SystemSound.play(SystemSoundType.click);
+  HapticFeedback.lightImpact();
+}
+
 // ============================================================================
-// THEME & BRAND COLORS
+// BRAND COLORS & 3D CARD DECORATION
 // ============================================================================
 class AppColors {
   static const teal = Color(0xFF0F766E);
@@ -30,6 +44,28 @@ class AppColors {
   static const emerald = Color(0xFF10B981);
   static const crimson = Color(0xFFEF4444);
   static const lightBg = Color(0xFFF8FAFC);
+}
+
+BoxDecoration card3DDecoration(BuildContext context, {Color accent = AppColors.teal}) {
+  final isDark = Theme.of(context).brightness == Brightness.dark;
+  return BoxDecoration(
+    borderRadius: BorderRadius.circular(18),
+    gradient: LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: isDark
+          ? [const Color(0xFF1E293B), const Color(0xFF0F172A)]
+          : [Colors.white, accent.withOpacity(0.06)],
+    ),
+    border: Border.all(color: accent.withOpacity(isDark ? 0.35 : 0.22), width: 1.2),
+    boxShadow: [
+      BoxShadow(
+        color: accent.withOpacity(isDark ? 0.22 : 0.14),
+        blurRadius: 12,
+        offset: const Offset(0, 6),
+      ),
+    ],
+  );
 }
 
 class PharmaVaultProApp extends StatefulWidget {
@@ -107,6 +143,7 @@ class VaultNote {
   final String summary;
   final int priceInr;
   final int coinCost;
+  final String pdfFileName;
   final List<String> pages;
 
   VaultNote({
@@ -119,6 +156,7 @@ class VaultNote {
     required this.summary,
     required this.priceInr,
     required this.coinCost,
+    this.pdfFileName = '',
     required this.pages,
   });
 }
@@ -201,7 +239,7 @@ const List<DrugProfile> kMedicines = [
 ];
 
 // ============================================================================
-// APP ROOT (AUTH + MAIN SHELL)
+// APP ROOT
 // ============================================================================
 class AppRoot extends StatefulWidget {
   final bool isDark;
@@ -224,7 +262,7 @@ class _AppRootState extends State<AppRoot> {
   Set<String> _unlockedIds = {};
   Set<String> _offlineIds = {};
 
-  int _tabIndex = 0; // 0=Home, 1=Quiz, 2=Saved, 3=Admin(if admin), 4=Settings
+  int _tabIndex = 0;
   late List<VaultNote> _notes;
   late List<VaultNote> _papers;
   late List<VaultQuiz> _quizzes;
@@ -381,6 +419,7 @@ class _AppRootState extends State<AppRoot> {
   }
 
   Future<void> _logout() async {
+    playTapFeedback();
     try {
       await FirebaseAuth.instance.signOut();
     } catch (_) {}
@@ -393,6 +432,7 @@ class _AppRootState extends State<AppRoot> {
   }
 
   void _unlockNote(VaultNote note, {bool viaCoins = false}) {
+    playTapFeedback();
     if (viaCoins) {
       if (_coins < note.coinCost) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -414,6 +454,7 @@ class _AppRootState extends State<AppRoot> {
   }
 
   void _toggleOffline(String noteId) {
+    playTapFeedback();
     setState(() {
       if (_offlineIds.contains(noteId)) {
         _offlineIds.remove(noteId);
@@ -448,7 +489,10 @@ class _AppRootState extends State<AppRoot> {
         userUid: _userUid,
         onUnlock: _unlockNote,
         onToggleOffline: _toggleOffline,
-        onGoQuiz: () => setState(() => _tabIndex = 1),
+        onGoQuiz: () {
+          playTapFeedback();
+          setState(() => _tabIndex = 1);
+        },
       ),
       QuizZoneScreen(
         quizzes: _quizzes,
@@ -469,7 +513,7 @@ class _AppRootState extends State<AppRoot> {
       ),
       if (_isAdmin)
         AdminPanelScreen(
-          onPublishNote: (note) {
+          onPublishNote: (note) async {
             setState(() {
               if (note.type == 'paper') {
                 _papers.insert(0, note);
@@ -477,15 +521,43 @@ class _AppRootState extends State<AppRoot> {
                 _notes.insert(0, note);
               }
             });
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('Published "${note.title}" live!')),
-            );
+            try {
+              await FirebaseFirestore.instance
+                  .collection(note.type == 'paper' ? 'oldPapers' : 'notes')
+                  .doc(note.id)
+                  .set({
+                'semester': note.semester,
+                'subject': note.subject,
+                'unit': note.unit,
+                'title': note.title,
+                'priceInr': note.priceInr,
+                'coinCost': note.coinCost,
+                'pdfFileName': note.pdfFileName,
+                'createdAt': DateTime.now().toIso8601String(),
+              });
+            } catch (_) {}
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('Published "${note.title}" (₹${note.priceInr} / ${note.coinCost} Coins)!')),
+              );
+            }
           },
-          onPublishQuiz: (quiz) {
+          onPublishQuiz: (quiz) async {
             setState(() => _quizzes.insert(0, quiz));
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Quiz question published live!')),
-            );
+            try {
+              await FirebaseFirestore.instance.collection('quizzes').add({
+                'topic': quiz.topic,
+                'question': quiz.question,
+                'options': quiz.options,
+                'correctIndex': quiz.correctIndex,
+                'explanation': quiz.explanation,
+              });
+            } catch (_) {}
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Quiz question published live!')),
+              );
+            }
           },
         ),
       SettingsScreen(
@@ -517,8 +589,8 @@ class _AppRootState extends State<AppRoot> {
         title: Row(
           children: [
             ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: Image.asset('assets/images/app_logo.png', width: 32, height: 32, fit: BoxFit.cover),
+              borderRadius: BorderRadius.circular(9),
+              child: Image.asset('assets/images/app_logo.png', width: 34, height: 34, fit: BoxFit.cover),
             ),
             const SizedBox(width: 10),
             Column(
@@ -538,9 +610,9 @@ class _AppRootState extends State<AppRoot> {
             margin: const EdgeInsets.only(right: 12),
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
-              color: AppColors.amber.withOpacity(0.2),
+              color: AppColors.amber.withOpacity(0.22),
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: AppColors.amber.withOpacity(0.5)),
+              border: Border.all(color: AppColors.amber.withOpacity(0.6)),
             ),
             child: Row(
               children: [
@@ -557,7 +629,10 @@ class _AppRootState extends State<AppRoot> {
         currentIndex: safeIdx,
         type: BottomNavigationBarType.fixed,
         selectedItemColor: AppColors.teal,
-        onTap: (i) => setState(() => _tabIndex = i),
+        onTap: (i) {
+          playTapFeedback();
+          setState(() => _tabIndex = i);
+        },
         items: navItems,
       ),
     );
@@ -565,7 +640,7 @@ class _AppRootState extends State<AppRoot> {
 }
 
 // ============================================================================
-// 1. AUTH SCREEN (NATIVE MATERIAL 3, ZERO DEMO BUTTONS)
+// 1. AUTH SCREEN
 // ============================================================================
 class AuthScreen extends StatefulWidget {
   final Future<void> Function(String uid, String name, String email) onSignedIn;
@@ -582,7 +657,58 @@ class _AuthScreenState extends State<AuthScreen> {
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
 
+
+  Future<void> _showForgotPasswordDialog() async {
+    playTapFeedback();
+    final resetCtrl = TextEditingController(text: _emailCtrl.text.trim());
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Reset Password'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Enter your registered email to receive a password reset link.', style: TextStyle(fontSize: 12)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: resetCtrl,
+              keyboardType: TextInputType.emailAddress,
+              decoration: const InputDecoration(labelText: 'Email Address', border: OutlineInputBorder()),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
+            onPressed: () async {
+              final mail = resetCtrl.text.trim();
+              if (mail.isEmpty) return;
+              Navigator.pop(ctx);
+              try {
+                await FirebaseAuth.instance.sendPasswordResetEmail(email: mail);
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Password reset link sent to $mail')),
+                  );
+                }
+              } catch (e) {
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Reset email failed: $e')),
+                  );
+                }
+              }
+            },
+            child: const Text('Send Reset Link'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _submit() async {
+    playTapFeedback();
     final email = _emailCtrl.text.trim();
     final pass = _passCtrl.text;
     final name = _nameCtrl.text.trim();
@@ -643,9 +769,15 @@ class _AuthScreenState extends State<AuthScreen> {
                 children: [
                   Row(
                     children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(16),
-                        child: Image.asset('assets/images/app_logo.png', width: 64, height: 64, fit: BoxFit.cover),
+                      Container(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(18),
+                          boxShadow: [BoxShadow(color: AppColors.amber.withOpacity(0.35), blurRadius: 16, offset: const Offset(0, 6))],
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(18),
+                          child: Image.asset('assets/images/app_logo.png', width: 68, height: 68, fit: BoxFit.cover),
+                        ),
                       ),
                       const SizedBox(width: 14),
                       const Expanded(
@@ -662,8 +794,18 @@ class _AuthScreenState extends State<AuthScreen> {
                     ],
                   ),
                   const SizedBox(height: 24),
-                  Card(
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? const Color(0xFF111827).withOpacity(0.92)
+                          : Colors.white.withOpacity(0.96),
+                      borderRadius: BorderRadius.circular(28),
+                      border: Border.all(color: Colors.white.withOpacity(0.35), width: 1.5),
+                      boxShadow: [
+                        BoxShadow(color: Colors.black.withOpacity(0.35), blurRadius: 28, offset: const Offset(0, 14)),
+                        BoxShadow(color: AppColors.tealBright.withOpacity(0.25), blurRadius: 20, offset: const Offset(0, -4)),
+                      ],
+                    ),
                     child: Padding(
                       padding: const EdgeInsets.all(20),
                       child: Column(
@@ -675,7 +817,10 @@ class _AuthScreenState extends State<AuthScreen> {
                               ButtonSegment(value: true, label: Text('Create Account')),
                             ],
                             selected: {_isSignUp},
-                            onSelectionChanged: (s) => setState(() => _isSignUp = s.first),
+                            onSelectionChanged: (s) {
+                              playTapFeedback();
+                              setState(() => _isSignUp = s.first);
+                            },
                           ),
                           const SizedBox(height: 16),
                           if (_isSignUp) ...[
@@ -696,7 +841,15 @@ class _AuthScreenState extends State<AuthScreen> {
                             obscureText: true,
                             decoration: const InputDecoration(labelText: 'Password', border: OutlineInputBorder()),
                           ),
-                          const SizedBox(height: 18),
+                          if (!_isSignUp)
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: TextButton(
+                                onPressed: _showForgotPasswordDialog,
+                                child: const Text('Forgot Password?', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                              ),
+                            ),
+                          const SizedBox(height: 10),
                           FilledButton(
                             style: FilledButton.styleFrom(
                               backgroundColor: AppColors.teal,
@@ -723,7 +876,7 @@ class _AuthScreenState extends State<AuthScreen> {
 }
 
 // ============================================================================
-// 2. HOME HUB (3 FOLDERS: B.PHARMA, OLD EXAM PAPER, MEDICINE KNOWLEDGE)
+// 2. HOME HUB (COLORFUL 3D CARDS + CLICK SOUNDS)
 // ============================================================================
 class HomeHubScreen extends StatefulWidget {
   final List<VaultNote> notes;
@@ -756,10 +909,71 @@ class HomeHubScreen extends StatefulWidget {
 }
 
 class _HomeHubScreenState extends State<HomeHubScreen> {
-  String _category = 'ROOT'; // 'ROOT' | 'BPHARMA' | 'PAPERS' | 'MEDICINE'
+  String _category = 'ROOT';
   int? _selectedSem;
   String? _selectedSub;
   String _medQuery = '';
+
+  late final Razorpay _razorpay;
+  VaultNote? _pendingPaymentNote;
+
+  @override
+  void initState() {
+    super.initState();
+    _razorpay = Razorpay();
+    _razorpay.on(Razorpay.EVENT_PAYMENT_SUCCESS, _handleRazorpaySuccess);
+    _razorpay.on(Razorpay.EVENT_PAYMENT_ERROR, _handleRazorpayError);
+  }
+
+  @override
+  void dispose() {
+    _razorpay.clear();
+    super.dispose();
+  }
+
+  void _handleRazorpaySuccess(PaymentSuccessResponse response) {
+    final note = _pendingPaymentNote;
+    _pendingPaymentNote = null;
+    if (note == null) return;
+    widget.onUnlock(note, viaCoins: false);
+    try {
+      FirebaseFirestore.instance.collection('payments').add({
+        'email': widget.userEmail,
+        'noteId': note.id,
+        'amountInr': note.priceInr,
+        'paymentId': response.paymentId ?? '',
+        'createdAt': DateTime.now().toIso8601String(),
+      });
+    } catch (_) {}
+  }
+
+  void _handleRazorpayError(PaymentFailureResponse response) {
+    _pendingPaymentNote = null;
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Payment cancelled/failed: ${response.message ?? response.code}')),
+      );
+    }
+  }
+
+  void _startRazorpayCheckout(VaultNote note) {
+    _pendingPaymentNote = note;
+    final options = {
+      'key': AppConfig.razorpayKeyId,
+      'amount': note.priceInr * 100,
+      'currency': 'INR',
+      'name': AppConfig.appName,
+      'description': note.title,
+      'prefill': {'email': widget.userEmail},
+    };
+    try {
+      _razorpay.open(options);
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Configure Razorpay Key ID in app_config.dart ($e)')),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -778,8 +992,9 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
         Container(
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
-            gradient: const LinearGradient(colors: [AppColors.teal, AppColors.navy]),
+            borderRadius: BorderRadius.circular(22),
+            gradient: const LinearGradient(colors: [AppColors.teal, Color(0xFF065F46), AppColors.navy]),
+            boxShadow: [BoxShadow(color: AppColors.teal.withOpacity(0.35), blurRadius: 16, offset: const Offset(0, 8))],
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -799,45 +1014,80 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
             ],
           ),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 20),
         const Text('MAIN CATEGORIES', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, letterSpacing: 1)),
         const SizedBox(height: 10),
-        _folderTile(
-          icon: Icons.menu_book_rounded,
-          color: AppColors.teal,
-          title: 'B.Pharma',
-          subtitle: 'All 8 Semesters • Subject Folders • 5 Units Each',
-          badge: '8 Semesters',
-          onTap: () => setState(() {
-            _category = 'BPHARMA';
-            _selectedSem = null;
-            _selectedSub = null;
-          }),
+        InkWell(
+          onTap: () {
+            playTapFeedback();
+            setState(() {
+              _category = 'BPHARMA';
+              _selectedSem = null;
+              _selectedSub = null;
+            });
+          },
+          borderRadius: BorderRadius.circular(18),
+          child: Container(
+            padding: const EdgeInsets.all(16),
+            decoration: card3DDecoration(context, accent: AppColors.teal),
+            child: Row(
+              children: [
+                Container(
+                  width: 50,
+                  height: 50,
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(colors: [AppColors.tealBright, AppColors.teal]),
+                    borderRadius: BorderRadius.circular(14),
+                    boxShadow: [BoxShadow(color: AppColors.teal.withOpacity(0.4), blurRadius: 8, offset: const Offset(0, 4))],
+                  ),
+                  child: const Icon(Icons.menu_book_rounded, color: Colors.white),
+                ),
+                const SizedBox(width: 14),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('B.Pharma', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                      SizedBox(height: 3),
+                      Text('All 8 Semesters • Subject Folders • 5 Units Each', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                    ],
+                  ),
+                ),
+                const Icon(Icons.chevron_right),
+              ],
+            ),
+          ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 14),
         Row(
           children: [
             Expanded(
-              child: _squareFolder(
+              child: _square3DFolder(
                 icon: Icons.description_rounded,
                 color: AppColors.amber,
                 title: 'Old Exam Paper',
                 subtitle: '${widget.papers.length} PYQs',
-                onTap: () => setState(() {
-                  _category = 'PAPERS';
-                  _selectedSem = null;
-                  _selectedSub = null;
-                }),
+                onTap: () {
+                  playTapFeedback();
+                  setState(() {
+                    _category = 'PAPERS';
+                    _selectedSem = null;
+                    _selectedSub = null;
+                  });
+                },
               ),
             ),
             const SizedBox(width: 12),
             Expanded(
-              child: _squareFolder(
+              child: _square3DFolder(
                 icon: Icons.medication_rounded,
                 color: AppColors.emerald,
                 title: 'Medicine Knowledge',
                 subtitle: '${kMedicines.length} Drug Profiles',
-                onTap: () => setState(() => _category = 'MEDICINE'),
+                onTap: () {
+                  playTapFeedback();
+                  setState(() => _category = 'MEDICINE');
+                },
               ),
             ),
           ],
@@ -846,42 +1096,7 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
     );
   }
 
-  Widget _folderTile({
-    required IconData icon,
-    required Color color,
-    required String title,
-    required String subtitle,
-    required String badge,
-    required VoidCallback onTap,
-  }) {
-    return Card(
-      child: ListTile(
-        contentPadding: const EdgeInsets.all(14),
-        leading: Container(
-          width: 48,
-          height: 48,
-          decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(14)),
-          child: Icon(icon, color: Colors.white),
-        ),
-        title: Row(
-          children: [
-            Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(12)),
-              child: Text(badge, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w800)),
-            ),
-          ],
-        ),
-        subtitle: Padding(padding: const EdgeInsets.only(top: 4), child: Text(subtitle, style: const TextStyle(fontSize: 12))),
-        trailing: const Icon(Icons.chevron_right),
-        onTap: onTap,
-      ),
-    );
-  }
-
-  Widget _squareFolder({
+  Widget _square3DFolder({
     required IconData icon,
     required Color color,
     required String title,
@@ -890,36 +1105,42 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
   }) {
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(16),
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                width: 42,
-                height: 42,
-                decoration: BoxDecoration(color: color.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
-                child: Icon(icon, color: color),
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        padding: const EdgeInsets.all(16),
+        decoration: card3DDecoration(context, accent: color),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: color.withOpacity(0.18),
+                borderRadius: BorderRadius.circular(12),
               ),
-              const SizedBox(height: 14),
-              Text(title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
-              const SizedBox(height: 2),
-              Text(subtitle, style: const TextStyle(fontSize: 11, color: Colors.grey)),
-            ],
-          ),
+              child: Icon(icon, color: color),
+            ),
+            const SizedBox(height: 14),
+            Text(title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+            const SizedBox(height: 2),
+            Text(subtitle, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+          ],
         ),
       ),
     );
   }
 
   Widget _buildSemesterGrid(bool isPaper, List<VaultNote> items) {
+    final accents = [AppColors.teal, AppColors.emerald, AppColors.amber, Colors.indigo];
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         TextButton.icon(
-          onPressed: () => setState(() => _category = 'ROOT'),
+          onPressed: () {
+            playTapFeedback();
+            setState(() => _category = 'ROOT');
+          },
           icon: const Icon(Icons.arrow_back, size: 16),
           label: const Text('Back to Home Folders'),
         ),
@@ -934,43 +1155,46 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
           itemCount: bPharmaSyllabus.length,
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: 2,
-            mainAxisSpacing: 10,
-            crossAxisSpacing: 10,
-            childAspectRatio: 1.35,
+            mainAxisSpacing: 12,
+            crossAxisSpacing: 12,
+            childAspectRatio: 1.32,
           ),
           itemBuilder: (_, i) {
             final sem = bPharmaSyllabus[i];
             final cnt = items.where((n) => n.semester == sem.semester).length;
+            final accent = accents[i % accents.length];
             return InkWell(
-              onTap: () => setState(() => _selectedSem = sem.semester),
-              borderRadius: BorderRadius.circular(16),
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          CircleAvatar(
-                            radius: 15,
-                            backgroundColor: AppColors.teal.withOpacity(0.15),
-                            child: Text('S${sem.semester}', style: const TextStyle(color: AppColors.teal, fontWeight: FontWeight.w800, fontSize: 12)),
-                          ),
-                          Text('${sem.subjects.length} Sub', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
-                        ],
-                      ),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(sem.title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
-                          Text('$cnt PDFs', style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                        ],
-                      ),
-                    ],
-                  ),
+              onTap: () {
+                playTapFeedback();
+                setState(() => _selectedSem = sem.semester);
+              },
+              borderRadius: BorderRadius.circular(18),
+              child: Container(
+                padding: const EdgeInsets.all(14),
+                decoration: card3DDecoration(context, accent: accent),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        CircleAvatar(
+                          radius: 15,
+                          backgroundColor: accent.withOpacity(0.18),
+                          child: Text('S${sem.semester}', style: TextStyle(color: accent, fontWeight: FontWeight.w800, fontSize: 12)),
+                        ),
+                        Text('${sem.subjects.length} Sub', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                      ],
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(sem.title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                        Text('$cnt PDFs', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             );
@@ -982,11 +1206,15 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
 
   Widget _buildSubjectBoxes(int semNum, bool isPaper, List<VaultNote> items) {
     final sem = bPharmaSyllabus.firstWhere((s) => s.semester == semNum);
+    final accent = isPaper ? AppColors.amber : AppColors.teal;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         TextButton.icon(
-          onPressed: () => setState(() => _selectedSem = null),
+          onPressed: () {
+            playTapFeedback();
+            setState(() => _selectedSem = null);
+          },
           icon: const Icon(Icons.arrow_back, size: 16),
           label: const Text('Back to Semesters'),
         ),
@@ -995,17 +1223,21 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
         ...List.generate(sem.subjects.length, (idx) {
           final sub = sem.subjects[idx];
           final subItems = items.where((n) => n.semester == semNum && n.subject == sub).toList();
-          return Card(
-            margin: const EdgeInsets.only(bottom: 10),
+          return Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: card3DDecoration(context, accent: accent),
             child: ListTile(
               leading: CircleAvatar(
-                backgroundColor: AppColors.teal.withOpacity(0.12),
-                child: const Icon(Icons.folder_open_rounded, color: AppColors.teal),
+                backgroundColor: accent.withOpacity(0.16),
+                child: Icon(Icons.folder_open_rounded, color: accent),
               ),
               title: Text(sub, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               subtitle: Text('BP${semNum}0${idx + 1}T • ${subItems.length} ${isPaper ? 'Papers' : 'Units'}', style: const TextStyle(fontSize: 12)),
               trailing: const Icon(Icons.chevron_right),
-              onTap: () => setState(() => _selectedSub = sub),
+              onTap: () {
+                playTapFeedback();
+                setState(() => _selectedSub = sub);
+              },
             ),
           );
         }),
@@ -1021,7 +1253,10 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
       padding: const EdgeInsets.all(16),
       children: [
         TextButton.icon(
-          onPressed: () => setState(() => _selectedSub = null),
+          onPressed: () {
+            playTapFeedback();
+            setState(() => _selectedSub = null);
+          },
           icon: const Icon(Icons.arrow_back, size: 16),
           label: Text('Back to Sem $semNum Subjects'),
         ),
@@ -1030,74 +1265,134 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
         ...list.map((note) {
           final unlocked = widget.isAdmin || widget.unlockedIds.contains(note.id);
           final offline = widget.offlineIds.contains(note.id);
-          return Card(
+          return Container(
             margin: const EdgeInsets.only(bottom: 12),
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(color: AppColors.teal.withOpacity(0.12), borderRadius: BorderRadius.circular(8)),
-                        child: Text(isPaper ? 'PYQ' : 'UNIT ${note.unit}', style: const TextStyle(color: AppColors.teal, fontSize: 10, fontWeight: FontWeight.w800)),
+            padding: const EdgeInsets.all(14),
+            decoration: card3DDecoration(context, accent: unlocked ? AppColors.emerald : AppColors.teal),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(color: AppColors.teal.withOpacity(0.15), borderRadius: BorderRadius.circular(8)),
+                      child: Text(isPaper ? 'PYQ' : 'UNIT ${note.unit}', style: const TextStyle(color: AppColors.teal, fontSize: 10, fontWeight: FontWeight.w800)),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: (unlocked ? AppColors.emerald : AppColors.crimson).withOpacity(0.15),
+                        borderRadius: BorderRadius.circular(12),
                       ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: (unlocked ? AppColors.emerald : AppColors.crimson).withOpacity(0.15),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Text(
-                          unlocked ? 'Unlocked' : 'Locked',
-                          style: TextStyle(color: unlocked ? AppColors.emerald : AppColors.crimson, fontSize: 10, fontWeight: FontWeight.w800),
-                        ),
+                      child: Text(
+                        unlocked ? 'Unlocked' : 'Locked',
+                        style: TextStyle(color: unlocked ? AppColors.emerald : AppColors.crimson, fontSize: 10, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(note.title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                const SizedBox(height: 4),
+                Text(note.summary, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                const SizedBox(height: 12),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    if (!unlocked) ...[
+                      OutlinedButton(
+                        onPressed: () => _openReader(note, previewOnly: true),
+                        child: const Text('Free Preview', style: TextStyle(fontSize: 12)),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
+                        onPressed: () {
+                          playTapFeedback();
+                          _showUnlockSheet(note);
+                        },
+                        child: Text('₹${note.priceInr} / ${note.coinCost} 🪙', style: const TextStyle(fontSize: 12)),
+                      ),
+                    ] else ...[
+                      OutlinedButton.icon(
+                        onPressed: () => widget.onToggleOffline(note.id),
+                        icon: Icon(offline ? Icons.offline_pin : Icons.download_outlined, size: 16),
+                        label: Text(offline ? 'Offline Saved' : 'Save Offline', style: const TextStyle(fontSize: 12)),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
+                        onPressed: () => _openReader(note, previewOnly: false),
+                        child: const Text('Open Reader', style: TextStyle(fontSize: 12)),
                       ),
                     ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(note.title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
-                  const SizedBox(height: 4),
-                  Text(note.summary, style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                  const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      if (!unlocked) ...[
-                        OutlinedButton(
-                          onPressed: () => _openReader(note, previewOnly: true),
-                          child: const Text('Free Preview', style: TextStyle(fontSize: 12)),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton(
-                          style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
-                          onPressed: () => _showUnlockSheet(note),
-                          child: Text('₹${note.priceInr} / ${note.coinCost} 🪙', style: const TextStyle(fontSize: 12)),
-                        ),
-                      ] else ...[
-                        OutlinedButton.icon(
-                          onPressed: () => widget.onToggleOffline(note.id),
-                          icon: Icon(offline ? Icons.offline_pin : Icons.download_outlined, size: 16),
-                          label: Text(offline ? 'Offline Saved' : 'Save Offline', style: const TextStyle(fontSize: 12)),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton(
-                          style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
-                          onPressed: () => _openReader(note, previewOnly: false),
-                          child: const Text('Open Reader', style: TextStyle(fontSize: 12)),
-                        ),
-                      ],
-                    ],
-                  ),
-                ],
-              ),
+                  ],
+                ),
+              ],
             ),
           );
         }),
       ],
+    );
+  }
+
+
+  void _showPaymentVerificationDialog(VaultNote note) {
+    final utrCtrl = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+        title: Text('Pay ₹${note.priceInr} & Verify', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(note.title, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppColors.teal.withOpacity(0.1),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: AppColors.teal.withOpacity(0.3)),
+              ),
+              child: const Text(
+                'Pay via UPI / Razorpay Gateway and enter your 12-digit UTR / Payment Reference ID below to unlock.',
+                style: TextStyle(fontSize: 11),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: utrCtrl,
+              decoration: const InputDecoration(
+                labelText: 'UTR / Transaction ID',
+                hintText: 'e.g. 412398765432',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppColors.emerald),
+            onPressed: () {
+              if (utrCtrl.text.trim().length < 6) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Enter valid 12-digit UTR / Payment ID!')),
+                );
+                return;
+              }
+              Navigator.pop(ctx);
+              widget.onUnlock(note, viaCoins: false);
+            },
+            child: const Text('Verify & Unlock'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1118,7 +1413,7 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
               style: FilledButton.styleFrom(backgroundColor: AppColors.teal, padding: const EdgeInsets.symmetric(vertical: 14)),
               onPressed: () {
                 Navigator.pop(context);
-                widget.onUnlock(note, viaCoins: false);
+                _startRazorpayCheckout(note);
               },
               icon: const Icon(Icons.credit_card),
               label: Text('Buy Now - ₹${note.priceInr}'),
@@ -1140,6 +1435,7 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
   }
 
   void _openReader(VaultNote note, {required bool previewOnly}) {
+    playTapFeedback();
     Navigator.push(
       context,
       MaterialPageRoute(
@@ -1162,7 +1458,10 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
       padding: const EdgeInsets.all(16),
       children: [
         TextButton.icon(
-          onPressed: () => setState(() => _category = 'ROOT'),
+          onPressed: () {
+            playTapFeedback();
+            setState(() => _category = 'ROOT');
+          },
           icon: const Icon(Icons.arrow_back, size: 16),
           label: const Text('Back to Home Folders'),
         ),
@@ -1177,23 +1476,22 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
           ),
         ),
         const SizedBox(height: 12),
-        ...filtered.map((m) => Card(
-              margin: const EdgeInsets.only(bottom: 10),
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(m.category, style: const TextStyle(color: AppColors.emerald, fontSize: 11, fontWeight: FontWeight.w800)),
-                    const SizedBox(height: 4),
-                    Text(m.name, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
-                    const SizedBox(height: 6),
-                    Text('MOA: ${m.moa}', style: const TextStyle(fontSize: 12)),
-                    Text('Uses: ${m.uses}', style: const TextStyle(fontSize: 12)),
-                    Text('Dose: ${m.dose}', style: const TextStyle(fontSize: 12)),
-                    Text('Caution: ${m.caution}', style: const TextStyle(fontSize: 12, color: AppColors.crimson)),
-                  ],
-                ),
+        ...filtered.map((m) => Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(14),
+              decoration: card3DDecoration(context, accent: AppColors.emerald),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(m.category, style: const TextStyle(color: AppColors.emerald, fontSize: 11, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 4),
+                  Text(m.name, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                  const SizedBox(height: 6),
+                  Text('MOA: ${m.moa}', style: const TextStyle(fontSize: 12)),
+                  Text('Uses: ${m.uses}', style: const TextStyle(fontSize: 12)),
+                  Text('Dose: ${m.dose}', style: const TextStyle(fontSize: 12)),
+                  Text('Caution: ${m.caution}', style: const TextStyle(fontSize: 12, color: AppColors.crimson)),
+                ],
               ),
             )),
       ],
@@ -1238,34 +1536,33 @@ class _SecurePdfReaderScreenState extends State<SecurePdfReaderScreen> {
         children: [
           Padding(
             padding: const EdgeInsets.all(20),
-            child: Card(
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text('Page ${_page + 1} of $maxPages • FLAG_SECURE Protected', style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                    const Divider(height: 24),
-                    Expanded(
-                      child: SingleChildScrollView(
-                        child: Text(widget.note.pages[_page], style: const TextStyle(fontSize: 15, height: 1.6)),
+            child: Container(
+              padding: const EdgeInsets.all(20),
+              decoration: card3DDecoration(context, accent: AppColors.teal),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text('Page ${_page + 1} of $maxPages • FLAG_SECURE Protected', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                  const Divider(height: 24),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      child: Text(widget.note.pages[_page], style: const TextStyle(fontSize: 15, height: 1.6)),
+                    ),
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      OutlinedButton(
+                        onPressed: _page > 0 ? () { playTapFeedback(); setState(() => _page--); } : null,
+                        child: const Text('Prev'),
                       ),
-                    ),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        OutlinedButton(
-                          onPressed: _page > 0 ? () => setState(() => _page--) : null,
-                          child: const Text('Prev'),
-                        ),
-                        OutlinedButton(
-                          onPressed: _page < maxPages - 1 ? () => setState(() => _page++) : null,
-                          child: const Text('Next'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+                      OutlinedButton(
+                        onPressed: _page < maxPages - 1 ? () { playTapFeedback(); setState(() => _page++); } : null,
+                        child: const Text('Next'),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
           ),
@@ -1287,8 +1584,34 @@ class _SecurePdfReaderScreenState extends State<SecurePdfReaderScreen> {
 }
 
 // ============================================================================
-// 4. QUIZ ZONE (+10 COINS + AD HOOK + SOUND)
+// 4. QUIZ ZONE WITH REAL FIREWORKS CONFETTI + 3s REWARDED AD HOOK
 // ============================================================================
+class _Particle {
+  double x, y, vx, vy, size;
+  Color color;
+  _Particle(this.x, this.y, this.vx, this.vy, this.size, this.color);
+}
+
+class _FireworksPainter extends CustomPainter {
+  final List<_Particle> particles;
+  final double progress;
+  _FireworksPainter(this.particles, this.progress);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint();
+    for (final p in particles) {
+      final dx = size.width * p.x + p.vx * progress * 220;
+      final dy = size.height * p.y + p.vy * progress * 220 + 180 * progress * progress;
+      paint.color = p.color.withOpacity((1.0 - progress).clamp(0.0, 1.0));
+      canvas.drawCircle(Offset(dx, dy), p.size, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _FireworksPainter old) => true;
+}
+
 class QuizZoneScreen extends StatefulWidget {
   final List<VaultQuiz> quizzes;
   final int coins;
@@ -1305,40 +1628,191 @@ class QuizZoneScreen extends StatefulWidget {
   State<QuizZoneScreen> createState() => _QuizZoneScreenState();
 }
 
-class _QuizZoneScreenState extends State<QuizZoneScreen> {
+class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProviderStateMixin {
   int _idx = 0;
   int? _selected;
   bool _submitted = false;
+  bool _showFireworks = false;
+
+  late final AnimationController _fwController;
+  List<_Particle> _particles = [];
+  RewardedAd? _rewardedAd;
+  DateTime? _lastAdShownAt;
+
+  void _loadAdMobRewardedAd() {
+    try {
+      RewardedAd.load(
+        adUnitId: AppConfig.rewardedQuizAdUnitId,
+        request: const AdRequest(),
+        rewardedAdLoadCallback: RewardedAdLoadCallback(
+          onAdLoaded: (ad) => _rewardedAd = ad,
+          onAdFailedToLoad: (_) => _rewardedAd = null,
+        ),
+      );
+    } catch (_) {}
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAdMobRewardedAd();
+    _fwController = AnimationController(vsync: this, duration: const Duration(milliseconds: 1100))
+      ..addStatusListener((status) {
+        if (status == AnimationStatus.completed) {
+          setState(() => _showFireworks = false);
+          _triggerRewardedQuizAd();
+        }
+      });
+  }
+
+  @override
+  void dispose() {
+    _fwController.dispose();
+    super.dispose();
+  }
+
+  void _launchFireworks() {
+    final rng = math.Random();
+    final colors = [AppColors.amber, AppColors.emerald, AppColors.tealBright, AppColors.crimson, Colors.purpleAccent, Colors.lightBlueAccent];
+    _particles = List.generate(55, (_) {
+      final angle = rng.nextDouble() * math.pi * 2;
+      final speed = 0.4 + rng.nextDouble() * 1.1;
+      return _Particle(
+        0.5,
+        0.38,
+        math.cos(angle) * speed,
+        math.sin(angle) * speed - 0.5,
+        3.5 + rng.nextDouble() * 4.5,
+        colors[rng.nextInt(colors.length)],
+      );
+    });
+    setState(() => _showFireworks = true);
+    _fwController.forward(from: 0);
+  }
 
   void _answer(int optIdx) {
     if (_submitted) return;
-    SystemSound.play(SystemSoundType.click);
+    playTapFeedback();
     setState(() {
       _selected = optIdx;
       _submitted = true;
     });
     if (optIdx == widget.quizzes[_idx].correctIndex) {
-      _triggerRewardedQuizAd();
+      HapticFeedback.heavyImpact();
+      _launchFireworks();
     }
   }
 
   void _triggerRewardedQuizAd() {
+    final now = DateTime.now();
+    final canShowAdMob = _rewardedAd != null &&
+        (_lastAdShownAt == null || now.difference(_lastAdShownAt!).inSeconds >= 45);
+
+    if (canShowAdMob) {
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: AppColors.navy,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: const Text('Correct Answer! 🎉', style: TextStyle(color: AppColors.amber, fontWeight: FontWeight.w800)),
+          content: const Text(
+            'Tap below to watch a short Rewarded Ad and claim +10 Coins!',
+            style: TextStyle(color: Colors.white70, fontSize: 13),
+          ),
+          actions: [
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: AppColors.amber, foregroundColor: AppColors.navy),
+              onPressed: () {
+                Navigator.pop(ctx);
+                final ad = _rewardedAd!;
+                _rewardedAd = null;
+                _lastAdShownAt = DateTime.now();
+                ad.fullScreenContentCallback = FullScreenContentCallback(
+                  onAdDismissedFullScreenContent: (a) {
+                    a.dispose();
+                    _loadAdMobRewardedAd();
+                  },
+                  onAdFailedToShowFullScreenContent: (a, _) {
+                    a.dispose();
+                    _loadAdMobRewardedAd();
+                  },
+                );
+                ad.show(onUserEarnedReward: (_, __) {
+                  widget.onEarnCoins(10);
+                });
+              },
+              child: const Text('Watch Ad & Claim +10 Coins'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+    int secondsLeft = 3;
+    Timer? timer;
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        title: const Text('🎉 Correct Answer!'),
-        content: const Text('Rewarded Quiz Ad Hook triggered.\nClaim +10 Coins to your PharmaVault Pro wallet!'),
-        actions: [
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.amber, foregroundColor: AppColors.navy),
-            onPressed: () {
-              Navigator.pop(ctx);
-              widget.onEarnCoins(10);
-            },
-            child: const Text('Claim +10 Coins'),
-          ),
-        ],
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          timer ??= Timer.periodic(const Duration(seconds: 1), (t) {
+            if (secondsLeft > 0) {
+              secondsLeft--;
+              if (ctx.mounted) setModalState(() {});
+            } else {
+              t.cancel();
+            }
+          });
+          return AlertDialog(
+            backgroundColor: AppColors.navy,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+            title: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('Rewarded Ad Hook', style: TextStyle(color: AppColors.amber, fontSize: 15, fontWeight: FontWeight.w800)),
+                Text(secondsLeft > 0 ? '${secondsLeft}s' : 'Ready!', style: const TextStyle(color: Colors.white70, fontSize: 13)),
+              ],
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(colors: [AppColors.teal, AppColors.emerald]),
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: const Column(
+                    children: [
+                      Icon(Icons.workspace_premium, color: AppColors.amber, size: 42),
+                      SizedBox(height: 8),
+                      Text('Right Answer Bonus (+10 Coins)', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800)),
+                      SizedBox(height: 4),
+                      Text('Unit: ca-app-pub-XXXX/QUIZ_REWARD_10', style: TextStyle(color: Colors.white70, fontSize: 10)),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                LinearProgressIndicator(value: (3 - secondsLeft) / 3, color: AppColors.amber),
+              ],
+            ),
+            actions: [
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: AppColors.amber, foregroundColor: AppColors.navy),
+                onPressed: secondsLeft > 0
+                    ? null
+                    : () {
+                        timer?.cancel();
+                        playTapFeedback();
+                        Navigator.pop(ctx);
+                        widget.onEarnCoins(10);
+                      },
+                child: Text(secondsLeft > 0 ? 'Playing Ad ($secondsLeft)...' : 'Claim +10 Coins'),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -1346,58 +1820,72 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> {
   @override
   Widget build(BuildContext context) {
     final q = widget.quizzes[_idx];
-    return ListView(
-      padding: const EdgeInsets.all(16),
+    return Stack(
       children: [
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(18),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text('${q.topic} • Q${_idx + 1}/${widget.quizzes.length}', style: const TextStyle(color: AppColors.teal, fontWeight: FontWeight.w800, fontSize: 12)),
-                const SizedBox(height: 10),
-                Text(q.question, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
-                const SizedBox(height: 16),
-                ...List.generate(q.options.length, (i) {
-                  Color? bg;
-                  if (_submitted) {
-                    if (i == q.correctIndex) bg = AppColors.emerald.withOpacity(0.18);
-                    else if (i == _selected) bg = AppColors.crimson.withOpacity(0.18);
-                  }
-                  return Container(
-                    margin: const EdgeInsets.only(bottom: 10),
-                    child: OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                        backgroundColor: bg,
-                        padding: const EdgeInsets.all(14),
-                        alignment: Alignment.centerLeft,
+        ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Container(
+              padding: const EdgeInsets.all(18),
+              decoration: card3DDecoration(context, accent: AppColors.teal),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text('${q.topic} • Q${_idx + 1}/${widget.quizzes.length}', style: const TextStyle(color: AppColors.teal, fontWeight: FontWeight.w800, fontSize: 12)),
+                  const SizedBox(height: 10),
+                  Text(q.question, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 16),
+                  ...List.generate(q.options.length, (i) {
+                    Color? bg;
+                    if (_submitted) {
+                      if (i == q.correctIndex) bg = AppColors.emerald.withOpacity(0.22);
+                      else if (i == _selected) bg = AppColors.crimson.withOpacity(0.22);
+                    }
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          backgroundColor: bg,
+                          padding: const EdgeInsets.all(14),
+                          alignment: Alignment.centerLeft,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        ),
+                        onPressed: _submitted ? null : () => _answer(i),
+                        child: Text(q.options[i]),
                       ),
-                      onPressed: _submitted ? null : () => _answer(i),
-                      child: Text(q.options[i]),
+                    );
+                  }),
+                  if (_submitted) ...[
+                    Text(q.explanation, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
+                      onPressed: () {
+                        playTapFeedback();
+                        setState(() {
+                          _idx = (_idx + 1) % widget.quizzes.length;
+                          _selected = null;
+                          _submitted = false;
+                        });
+                      },
+                      child: const Text('Next Question →'),
                     ),
-                  );
-                }),
-                if (_submitted) ...[
-                  Text(q.explanation, style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                  const SizedBox(height: 12),
-                  FilledButton(
-                    style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
-                    onPressed: () {
-                      SystemSound.play(SystemSoundType.click);
-                      setState(() {
-                        _idx = (_idx + 1) % widget.quizzes.length;
-                        _selected = null;
-                        _submitted = false;
-                      });
-                    },
-                    child: const Text('Next Question →'),
-                  ),
+                  ],
                 ],
-              ],
+              ),
+            ),
+          ],
+        ),
+        if (_showFireworks)
+          IgnorePointer(
+            child: AnimatedBuilder(
+              animation: _fwController,
+              builder: (_, __) => CustomPaint(
+                size: MediaQuery.of(context).size,
+                painter: _FireworksPainter(_particles, _fwController.value),
+              ),
             ),
           ),
-        ),
       ],
     );
   }
@@ -1442,8 +1930,9 @@ class SavedOfflineScreen extends StatelessWidget {
       itemCount: saved.length,
       itemBuilder: (_, i) {
         final note = saved[i];
-        return Card(
-          margin: const EdgeInsets.only(bottom: 10),
+        return Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          decoration: card3DDecoration(context, accent: AppColors.emerald),
           child: ListTile(
             title: Text(note.title, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
             subtitle: Text('Sem ${note.semester} • ${note.subject}', style: const TextStyle(fontSize: 12)),
@@ -1451,17 +1940,20 @@ class SavedOfflineScreen extends StatelessWidget {
               icon: const Icon(Icons.delete_outline, color: AppColors.crimson),
               onPressed: () => onToggleOffline(note.id),
             ),
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => SecurePdfReaderScreen(
-                  note: note,
-                  previewOnly: false,
-                  userEmail: userEmail,
-                  userUid: userUid,
+            onTap: () {
+              playTapFeedback();
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => SecurePdfReaderScreen(
+                    note: note,
+                    previewOnly: false,
+                    userEmail: userEmail,
+                    userUid: userUid,
+                  ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         );
       },
@@ -1470,7 +1962,7 @@ class SavedOfflineScreen extends StatelessWidget {
 }
 
 // ============================================================================
-// 6. ADMIN PANEL (NOTE PDF, OLD PAPER, QUIZ UPLOAD)
+// 6. ADMIN PANEL (PDF PICKER + PRICE ₹ + COINS + QUIZ)
 // ============================================================================
 class AdminPanelScreen extends StatefulWidget {
   final ValueChanged<VaultNote> onPublishNote;
@@ -1483,16 +1975,31 @@ class AdminPanelScreen extends StatefulWidget {
 }
 
 class _AdminPanelScreenState extends State<AdminPanelScreen> {
-  String _mode = 'note'; // 'note' | 'paper' | 'quiz'
+  String _mode = 'note';
   int _sem = 1;
   String _sub = bPharmaSyllabus.first.subjects.first;
   int _unit = 1;
+  String? _pickedPdfName;
+
   final _titleCtrl = TextEditingController();
+  final _priceCtrl = TextEditingController(text: '150');
+  final _coinCtrl = TextEditingController(text: '500');
   final _qCtrl = TextEditingController();
   final _o0 = TextEditingController();
   final _o1 = TextEditingController();
   final _o2 = TextEditingController();
   final _o3 = TextEditingController();
+
+  Future<void> _pickPdf() async {
+    playTapFeedback();
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['pdf'],
+    );
+    if (res != null && res.files.isNotEmpty) {
+      setState(() => _pickedPdfName = res.files.first.name);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1509,7 +2016,10 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
             ButtonSegment(value: 'quiz', label: Text('Add Quiz')),
           ],
           selected: {_mode},
-          onSelectionChanged: (s) => setState(() => _mode = s.first),
+          onSelectionChanged: (s) {
+            playTapFeedback();
+            setState(() => _mode = s.first);
+          },
         ),
         const SizedBox(height: 16),
         if (_mode != 'quiz') ...[
@@ -1543,11 +2053,44 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
               border: const OutlineInputBorder(),
             ),
           ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _priceCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'Paid Price (₹)', border: OutlineInputBorder()),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  controller: _coinCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'Coin Cost', border: OutlineInputBorder()),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 14)),
+            onPressed: _pickPdf,
+            icon: const Icon(Icons.picture_as_pdf, color: AppColors.crimson),
+            label: Text(_pickedPdfName == null ? 'Pick PDF File from Device' : 'Selected: $_pickedPdfName'),
+          ),
           const SizedBox(height: 16),
           FilledButton.icon(
             style: FilledButton.styleFrom(backgroundColor: AppColors.teal, padding: const EdgeInsets.symmetric(vertical: 14)),
             onPressed: () {
-              if (_titleCtrl.text.trim().isEmpty) return;
+              playTapFeedback();
+              if (_titleCtrl.text.trim().isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Please enter Title')));
+                return;
+              }
+              final price = int.tryParse(_priceCtrl.text) ?? 150;
+              final coins = int.tryParse(_coinCtrl.text) ?? 500;
               widget.onPublishNote(VaultNote(
                 id: 'adm-${DateTime.now().millisecondsSinceEpoch}',
                 type: _mode,
@@ -1555,12 +2098,14 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                 subject: _sub,
                 unit: _unit,
                 title: _titleCtrl.text.trim(),
-                summary: 'Published by Admin (Himanshu Singh)',
-                priceInr: 150,
-                coinCost: 500,
-                pages: ['Free Preview: ${_titleCtrl.text.trim()}', 'Full Content unlocked inside PharmaVault Pro.'],
+                summary: 'Published by Admin (Himanshu Singh)${_pickedPdfName != null ? " • $_pickedPdfName" : ""}',
+                priceInr: price,
+                coinCost: coins,
+                pdfFileName: _pickedPdfName ?? '',
+                pages: ['Free Preview: ${_titleCtrl.text.trim()}', 'Full PDF unlocked inside PharmaVault Pro.'],
               ));
               _titleCtrl.clear();
+              setState(() => _pickedPdfName = null);
             },
             icon: const Icon(Icons.cloud_upload),
             label: Text(_mode == 'paper' ? 'Publish Old Paper' : 'Publish Unit Note'),
@@ -1579,6 +2124,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: AppColors.emerald, padding: const EdgeInsets.symmetric(vertical: 14)),
             onPressed: () {
+              playTapFeedback();
               if (_qCtrl.text.trim().isEmpty) return;
               widget.onPublishQuiz(VaultQuiz(
                 topic: _sub,
@@ -1598,7 +2144,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
 }
 
 // ============================================================================
-// 7. SETTINGS, ABOUT & POLICY MODAL, LOGOUT
+// 7. SETTINGS & COLORFUL 3D GREEN ABOUT DIALOG
 // ============================================================================
 class SettingsScreen extends StatelessWidget {
   final String name;
@@ -1618,12 +2164,80 @@ class SettingsScreen extends StatelessWidget {
     required this.onLogout,
   });
 
+  void _showColorfulAbout(BuildContext context) {
+    playTapFeedback();
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.transparent,
+        child: Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(24),
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF065F46), AppColors.teal, AppColors.navy],
+            ),
+            boxShadow: [
+              BoxShadow(color: AppColors.emerald.withOpacity(0.45), blurRadius: 22, offset: const Offset(0, 10)),
+            ],
+            border: Border.all(color: AppColors.emerald.withOpacity(0.5), width: 1.5),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(16),
+                child: Image.asset('assets/images/app_logo.png', width: 64, height: 64, fit: BoxFit.cover),
+              ),
+              const SizedBox(height: 12),
+              const Text('PharmaVault Pro v1.0.0', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                decoration: BoxDecoration(color: AppColors.amber, borderRadius: BorderRadius.circular(20)),
+                child: const Text('Created by Himanshu Singh', style: TextStyle(color: AppColors.navy, fontWeight: FontWeight.w800, fontSize: 12)),
+              ),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(0.25),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.white24),
+                ),
+                child: const Text(
+                  'Transfer, Anti-Piracy & Usage Policy:\n'
+                  '• Unlocked notes (₹150 or 500 Coins) are licensed strictly for single-user personal study.\n'
+                  '• Account transfer, screen capture, printing, or redistribution is prohibited.\n'
+                  '• Offline files are stored inside encrypted app-private storage.',
+                  style: TextStyle(color: Colors.white, fontSize: 12, height: 1.45),
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: AppColors.emerald, foregroundColor: Colors.white),
+                onPressed: () {
+                  playTapFeedback();
+                  Navigator.pop(ctx);
+                },
+                child: const Text('Close'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Card(
+        Container(
+          decoration: card3DDecoration(context, accent: AppColors.teal),
           child: ListTile(
             leading: CircleAvatar(
               backgroundColor: AppColors.teal,
@@ -1636,37 +2250,27 @@ class SettingsScreen extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 12),
-        Card(
+        Container(
+          decoration: card3DDecoration(context, accent: AppColors.amber),
           child: SwitchListTile(
             title: const Text('Dark Mode', style: TextStyle(fontWeight: FontWeight.w700)),
             subtitle: Text(isDark ? 'Dark theme active' : 'Light theme active'),
             value: isDark,
-            onChanged: onToggleTheme,
+            onChanged: (v) {
+              playTapFeedback();
+              onToggleTheme(v);
+            },
           ),
         ),
         const SizedBox(height: 12),
-        Card(
+        Container(
+          decoration: card3DDecoration(context, accent: AppColors.emerald),
           child: ListTile(
-            leading: const Icon(Icons.info_outline, color: AppColors.teal),
+            leading: const Icon(Icons.info_outline, color: AppColors.emerald),
             title: const Text('About PharmaVault & Policy', style: TextStyle(fontWeight: FontWeight.w700)),
             subtitle: const Text('v1.0.0 • Created by Himanshu Singh'),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => showDialog(
-              context: context,
-              builder: (ctx) => AlertDialog(
-                title: const Text('PharmaVault Pro v1.0.0'),
-                content: const Text(
-                  'Created by Himanshu Singh\n\n'
-                  'Transfer, Anti-Piracy & Usage Policy:\n'
-                  '• Unlocked notes (₹150 or 500 Coins) are licensed strictly for single-user personal study.\n'
-                  '• Account transfer, screen capture, printing, or redistribution is prohibited.\n'
-                  '• Offline files are stored inside encrypted app-private storage.',
-                ),
-                actions: [
-                  TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
-                ],
-              ),
-            ),
+            onTap: () => _showColorfulAbout(context),
           ),
         ),
         const SizedBox(height: 20),
