@@ -480,6 +480,37 @@ class _AppRootState extends State<AppRoot> {
     await _saveSession();
   }
 
+  Future<void> _deleteNote(VaultNote note) async {
+    playTapFeedback();
+    setState(() {
+      _notes.removeWhere((n) => n.id == note.id);
+      _papers.removeWhere((n) => n.id == note.id);
+      _offlineIds.remove(note.id);
+    });
+    await PrivateOfflineVault.deleteEncrypted(note.id);
+    if (note.pdfPath.isNotEmpty) {
+      try {
+        final f = File(note.pdfPath);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+    try {
+      await FirebaseFirestore.instance
+          .collection(note.type == 'paper' ? 'oldPapers' : 'notes')
+          .doc(note.id)
+          .delete();
+    } catch (_) {}
+    try {
+      await FirebaseStorage.instance.ref('pharmavault_pdfs/${note.id}.pdf').delete();
+    } catch (_) {}
+    await _saveSession();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Deleted "${note.title}" from App, Firestore & Storage')),
+      );
+    }
+  }
+
   void _unlockNote(VaultNote note, {bool viaCoins = false}) {
     playTapFeedback();
     if (viaCoins) {
@@ -560,6 +591,7 @@ class _AppRootState extends State<AppRoot> {
         userUid: _userUid,
         onUnlock: _unlockNote,
         onToggleOffline: _toggleOffline,
+        onDeleteNote: _deleteNote,
         onGoQuiz: () {
           playTapFeedback();
           setState(() => _tabIndex = 1);
@@ -725,6 +757,7 @@ class AuthScreen extends StatefulWidget {
 class _AuthScreenState extends State<AuthScreen> {
   bool _isSignUp = false;
   bool _loading = false;
+  bool _hidePassword = false;
   final _nameCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
@@ -910,8 +943,15 @@ class _AuthScreenState extends State<AuthScreen> {
                           const SizedBox(height: 12),
                           TextField(
                             controller: _passCtrl,
-                            obscureText: true,
-                            decoration: const InputDecoration(labelText: 'Password', border: OutlineInputBorder()),
+                            obscureText: _hidePassword,
+                            decoration: InputDecoration(
+                              labelText: 'Password',
+                              border: const OutlineInputBorder(),
+                              suffixIcon: IconButton(
+                                icon: Icon(_hidePassword ? Icons.visibility_off : Icons.visibility),
+                                onPressed: () => setState(() => _hidePassword = !_hidePassword),
+                              ),
+                            ),
                           ),
                           if (!_isSignUp)
                             Align(
@@ -960,6 +1000,7 @@ class HomeHubScreen extends StatefulWidget {
   final String userUid;
   final void Function(VaultNote note, {bool viaCoins}) onUnlock;
   final void Function(String noteId) onToggleOffline;
+  final Future<void> Function(VaultNote note) onDeleteNote;
   final VoidCallback onGoQuiz;
 
   const HomeHubScreen({
@@ -973,6 +1014,7 @@ class HomeHubScreen extends StatefulWidget {
     required this.userUid,
     required this.onUnlock,
     required this.onToggleOffline,
+    required this.onDeleteNote,
     required this.onGoQuiz,
   });
 
@@ -1369,16 +1411,30 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
                       decoration: BoxDecoration(color: AppColors.teal.withOpacity(0.15), borderRadius: BorderRadius.circular(8)),
                       child: Text(isPaper ? 'PYQ' : 'UNIT ${note.unit}', style: const TextStyle(color: AppColors.teal, fontSize: 10, fontWeight: FontWeight.w800)),
                     ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: (unlocked ? AppColors.emerald : AppColors.crimson).withOpacity(0.15),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Text(
-                        unlocked ? 'Unlocked' : 'Locked',
-                        style: TextStyle(color: unlocked ? AppColors.emerald : AppColors.crimson, fontSize: 10, fontWeight: FontWeight.w800),
-                      ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (widget.isAdmin)
+                          IconButton(
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(),
+                            icon: const Icon(Icons.delete_outline, color: AppColors.crimson, size: 20),
+                            tooltip: 'Delete PDF',
+                            onPressed: () => widget.onDeleteNote(note),
+                          ),
+                        if (widget.isAdmin) const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: (unlocked ? AppColors.emerald : AppColors.crimson).withOpacity(0.15),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            unlocked ? 'Unlocked' : 'Locked',
+                            style: TextStyle(color: unlocked ? AppColors.emerald : AppColors.crimson, fontSize: 10, fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -1391,11 +1447,7 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     if (!unlocked) ...[
-                      OutlinedButton(
-                        onPressed: () => _openReader(note, previewOnly: true),
-                        child: const Text('Free Preview', style: TextStyle(fontSize: 12)),
-                      ),
-                      const SizedBox(width: 8),
+
                       FilledButton(
                         style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
                         onPressed: () {
@@ -1860,7 +1912,12 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
       }
       if (_cooldownLeft <= 1) {
         t.cancel();
-        setState(() => _cooldownLeft = 0);
+        setState(() {
+          _cooldownLeft = 0;
+          _idx = (_idx + 1) % widget.quizzes.length;
+          _selected = null;
+          _submitted = false;
+        });
       } else {
         setState(() => _cooldownLeft--);
       }
@@ -1938,13 +1995,13 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
               style: FilledButton.styleFrom(backgroundColor: AppColors.amber, foregroundColor: AppColors.navy),
               onPressed: () {
                 Navigator.pop(ctx);
+                _start40sCooldown();
                 final ad = _rewardedAd!;
                 _rewardedAd = null;
                 ad.fullScreenContentCallback = FullScreenContentCallback(
                   onAdDismissedFullScreenContent: (a) {
                     a.dispose();
                     _loadAdMobRewardedAd();
-                    _start40sCooldown();
                   },
                   onAdFailedToShowFullScreenContent: (a, _) {
                     a.dispose();
