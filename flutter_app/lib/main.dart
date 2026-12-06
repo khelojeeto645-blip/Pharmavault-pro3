@@ -592,7 +592,6 @@ class _AppRootState extends State<AppRoot> {
       _isAdmin = false;
       _tabIndex = 0;
     });
-    _listenToUserDoc(uid);
     await _saveSession();
   }
 
