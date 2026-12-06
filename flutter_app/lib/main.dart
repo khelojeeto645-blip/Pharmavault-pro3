@@ -529,33 +529,36 @@ class _AppRootState extends State<AppRoot> {
 
   Future<void> _restoreSession() async {
     final prefs = await SharedPreferences.getInstance();
-    final savedEmail = prefs.getString('pv_email');
-    if (savedEmail != null && savedEmail.isNotEmpty) {
+    final savedEmail = prefs.getString('pv_active_email');
+    final savedUid = prefs.getString('pv_active_uid') ?? '';
+    if (savedEmail != null && savedEmail.isNotEmpty && savedUid.isNotEmpty) {
       setState(() {
         _userEmail = savedEmail;
-        _userName = prefs.getString('pv_name') ?? 'Student';
-        _userUid = prefs.getString('pv_uid') ?? 'uid-local';
+        _userName = prefs.getString('pv_active_name') ?? 'Student';
+        _userUid = savedUid;
         _isAdmin = savedEmail.toLowerCase() == adminEmail;
-        _coins = prefs.getInt('pv_coins') ?? 150;
-        _unlockedIds = (prefs.getStringList('pv_unlocked') ?? []).toSet();
-        _offlineIds = (prefs.getStringList('pv_offline') ?? []).toSet();
+        _coins = prefs.getInt('pv_coins_$savedUid') ?? 150;
+        _unlockedIds = (prefs.getStringList('pv_unlocked_$savedUid') ?? []).toSet();
+        _offlineIds = (prefs.getStringList('pv_offline_$savedUid') ?? []).toSet();
       });
-      _listenToUserDoc(_userUid);
+      _listenToUserDoc(savedUid);
     }
   }
 
   Future<void> _saveSession() async {
     final prefs = await SharedPreferences.getInstance();
-    if (_userEmail == null) {
-      await prefs.remove('pv_email');
+    if (_userEmail == null || _userUid.isEmpty) {
+      await prefs.remove('pv_active_email');
+      await prefs.remove('pv_active_uid');
+      await prefs.remove('pv_active_name');
       return;
     }
-    await prefs.setString('pv_email', _userEmail!);
-    await prefs.setString('pv_name', _userName);
-    await prefs.setString('pv_uid', _userUid);
-    await prefs.setInt('pv_coins', _coins);
-    await prefs.setStringList('pv_unlocked', _unlockedIds.toList());
-    await prefs.setStringList('pv_offline', _offlineIds.toList());
+    await prefs.setString('pv_active_email', _userEmail!);
+    await prefs.setString('pv_active_name', _userName);
+    await prefs.setString('pv_active_uid', _userUid);
+    await prefs.setInt('pv_coins_$_userUid', _coins);
+    await prefs.setStringList('pv_unlocked_$_userUid', _unlockedIds.toList());
+    await prefs.setStringList('pv_offline_$_userUid', _offlineIds.toList());
 
     try {
       await FirebaseFirestore.instance.collection('users').doc(_userUid).set({
@@ -570,11 +573,37 @@ class _AppRootState extends State<AppRoot> {
 
   Future<void> _onSignedIn(String uid, String name, String email) async {
     final cleanEmail = email.trim().toLowerCase();
+    final prefs = await SharedPreferences.getInstance();
+
+    // Start fresh with this user's own stored data (NEVER carry over previous user's state!)
+    int loadedCoins = prefs.getInt('pv_coins_$uid') ?? 150;
+    Set<String> loadedUnlocked = (prefs.getStringList('pv_unlocked_$uid') ?? []).toSet();
+    final Set<String> loadedOffline = (prefs.getStringList('pv_offline_$uid') ?? []).toSet();
+    String resolvedName = name.isNotEmpty ? name : cleanEmail.split('@').first;
+
+    try {
+      final snap = await FirebaseFirestore.instance.collection('users').doc(uid).get();
+      if (snap.exists && snap.data() != null) {
+        final d = snap.data()!;
+        if (d['coins'] is int) loadedCoins = d['coins'] as int;
+        if (d['unlockedNoteIds'] is List) {
+          loadedUnlocked = List<String>.from(d['unlockedNoteIds']).toSet();
+        }
+        if (d['name'] is String && (d['name'] as String).isNotEmpty) {
+          resolvedName = d['name'] as String;
+        }
+      }
+    } catch (_) {}
+
+    if (!mounted) return;
     setState(() {
       _userUid = uid;
-      _userName = name.isNotEmpty ? name : cleanEmail.split('@').first;
+      _userName = resolvedName;
       _userEmail = cleanEmail;
       _isAdmin = cleanEmail == adminEmail;
+      _coins = loadedCoins;
+      _unlockedIds = loadedUnlocked;
+      _offlineIds = loadedOffline;
       _tabIndex = 0;
     });
     _listenToUserDoc(uid);
@@ -589,7 +618,12 @@ class _AppRootState extends State<AppRoot> {
     } catch (_) {}
     setState(() {
       _userEmail = null;
+      _userUid = '';
+      _userName = 'Student';
       _isAdmin = false;
+      _coins = 150;
+      _unlockedIds = {};
+      _offlineIds = {};
       _tabIndex = 0;
     });
     await _saveSession();
