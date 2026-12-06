@@ -44,6 +44,9 @@ jobs:
           manifest = Path("android/app/src/main/AndroidManifest.xml")
           txt = manifest.read_text()
           meta = '<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-3133400112547652~9298226231"/>'
+          perm = '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>'
+          if "WRITE_EXTERNAL_STORAGE" not in txt:
+              txt = txt.replace("<application", f"    {perm}\n    <application")
           if "com.google.android.gms.ads.APPLICATION_ID" not in txt:
               txt = txt.replace("</application>", f"        {meta}\n    </application>")
               manifest.write_text(txt)
