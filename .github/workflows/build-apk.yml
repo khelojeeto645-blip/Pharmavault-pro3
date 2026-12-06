@@ -1,4 +1,4 @@
-name: Build PharmaVault Pro APK
+aname: Build PharmaVault Pro APK
 
 on:
   push:
