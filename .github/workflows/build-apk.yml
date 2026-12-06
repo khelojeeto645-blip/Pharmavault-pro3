@@ -24,7 +24,7 @@ jobs:
           flutter-version: '3.24.5'
           channel: 'stable'
 
-      - name: Generate Android wrapper & configure Firebase + Launcher Icon
+      - name: Generate Android wrapper & configure Firebase + AdMob + Launcher Icon
         working-directory: flutter_app
         run: |
           flutter create --platforms=android --org com.himanshu --project-name pharmavault_pro .
@@ -39,6 +39,15 @@ jobs:
           if [ -f android/app/build.gradle.kts ]; then
             sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/g' android/app/build.gradle.kts
           fi
+          python3 - << 'PYEOF'
+          from pathlib import Path
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          txt = manifest.read_text()
+          meta = '<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-3133400112547652~9298226231"/>'
+          if "com.google.android.gms.ads.APPLICATION_ID" not in txt:
+              txt = txt.replace("</application>", f"        {meta}\n    </application>")
+              manifest.write_text(txt)
+          PYEOF
 
       - name: Install dependencies, generate app icon & build APK
         working-directory: flutter_app
