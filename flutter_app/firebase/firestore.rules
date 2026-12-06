@@ -6,22 +6,33 @@ service cloud.firestore {
     }
     function isVerifiedAdmin() {
       return isSignedIn()
-        && request.auth.token.email == 'himanshu.singh@pharmavault.in'
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+        && request.auth.token.email == 'himanshu.singh@pharmavault.in';
     }
 
     match /users/{uid} {
-      allow read: if isSignedIn() && request.auth.uid == uid;
-      allow create: if isSignedIn() && request.auth.uid == uid
-        && request.resource.data.role == 'student';
-      allow update: if isSignedIn() && request.auth.uid == uid
-        && request.resource.data.role == resource.data.role
-        && request.resource.data.unlockedNoteIds == resource.data.unlockedNoteIds;
+      allow read: if isSignedIn() && (request.auth.uid == uid || isVerifiedAdmin());
+      allow create: if isSignedIn() && request.auth.uid == uid;
+      allow update: if isSignedIn() && (request.auth.uid == uid || isVerifiedAdmin());
     }
 
     match /notes/{noteId} {
       allow read: if isSignedIn();
       allow write: if isVerifiedAdmin();
+    }
+
+    match /oldPapers/{paperId} {
+      allow read: if isSignedIn();
+      allow write: if isVerifiedAdmin();
+    }
+
+    match /quizzes/{quizId} {
+      allow read: if isSignedIn();
+      allow write: if isVerifiedAdmin();
+    }
+
+    match /payments/{paymentId} {
+      allow create: if isSignedIn();
+      allow read: if isVerifiedAdmin() || (isSignedIn() && resource.data.email == request.auth.token.email);
     }
   }
 }

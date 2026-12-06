@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:syncfusion_flutter_pdfviewer/pdfviewer.dart';
+import 'package:audioplayers/audioplayers.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -30,9 +31,16 @@ void main() async {
   runApp(const PharmaVaultProApp());
 }
 
+final AudioPlayer _sfxPlayer = AudioPlayer();
+
 void playTapFeedback() {
-  SystemSound.play(SystemSoundType.click);
   HapticFeedback.lightImpact();
+  _sfxPlayer.play(AssetSource('sounds/tap.wav')).catchError((_) {});
+}
+
+void playWinSound() {
+  HapticFeedback.heavyImpact();
+  _sfxPlayer.play(AssetSource('sounds/win.wav')).catchError((_) {});
 }
 
 // ============================================================================
@@ -316,6 +324,11 @@ class _AppRootState extends State<AppRoot> {
   late List<VaultNote> _papers;
   late List<VaultQuiz> _quizzes;
 
+  StreamSubscription<QuerySnapshot>? _notesSub;
+  StreamSubscription<QuerySnapshot>? _papersSub;
+  StreamSubscription<QuerySnapshot>? _quizzesSub;
+  StreamSubscription<DocumentSnapshot>? _userSub;
+
   @override
   void initState() {
     super.initState();
@@ -323,6 +336,105 @@ class _AppRootState extends State<AppRoot> {
     _papers = _buildInitialPapers();
     _quizzes = _buildInitialQuizzes();
     _restoreSession();
+    _startCloudSync();
+  }
+
+  @override
+  void dispose() {
+    _notesSub?.cancel();
+    _papersSub?.cancel();
+    _quizzesSub?.cancel();
+    _userSub?.cancel();
+    super.dispose();
+  }
+
+  void _startCloudSync() {
+    try {
+      _notesSub = FirebaseFirestore.instance.collection('notes').snapshots().listen((snap) {
+        final base = _buildInitialNotes();
+        final cloudNotes = snap.docs.map((d) {
+          final data = d.data();
+          return VaultNote(
+            id: d.id,
+            type: 'note',
+            semester: (data['semester'] ?? 1) as int,
+            subject: (data['subject'] ?? '') as String,
+            unit: (data['unit'] ?? 1) as int,
+            title: (data['title'] ?? 'Untitled Note') as String,
+            summary: (data['summary'] ?? 'Uploaded by Admin') as String,
+            priceInr: (data['priceInr'] ?? 150) as int,
+            coinCost: (data['coinCost'] ?? 500) as int,
+            pdfFileName: (data['pdfFileName'] ?? '') as String,
+            pdfUrl: (data['pdfUrl'] ?? '') as String,
+            pages: ['Cloud PDF: ${data['title'] ?? ''}', 'Unlocked inside PharmaVault Pro.'],
+          );
+        }).toList();
+        if (mounted) {
+          setState(() => _notes = [...cloudNotes, ...base]);
+        }
+      }, onError: (_) {});
+
+      _papersSub = FirebaseFirestore.instance.collection('oldPapers').snapshots().listen((snap) {
+        final base = _buildInitialPapers();
+        final cloudPapers = snap.docs.map((d) {
+          final data = d.data();
+          return VaultNote(
+            id: d.id,
+            type: 'paper',
+            semester: (data['semester'] ?? 1) as int,
+            subject: (data['subject'] ?? '') as String,
+            unit: (data['unit'] ?? 1) as int,
+            title: (data['title'] ?? 'Old Paper') as String,
+            summary: (data['summary'] ?? 'Uploaded by Admin') as String,
+            priceInr: (data['priceInr'] ?? 150) as int,
+            coinCost: (data['coinCost'] ?? 500) as int,
+            pdfFileName: (data['pdfFileName'] ?? '') as String,
+            pdfUrl: (data['pdfUrl'] ?? '') as String,
+            pages: ['Cloud PYQ: ${data['title'] ?? ''}', 'Unlocked inside PharmaVault Pro.'],
+          );
+        }).toList();
+        if (mounted) {
+          setState(() => _papers = [...cloudPapers, ...base]);
+        }
+      }, onError: (_) {});
+
+      _quizzesSub = FirebaseFirestore.instance.collection('quizzes').snapshots().listen((snap) {
+        final base = _buildInitialQuizzes();
+        final cloudQuizzes = snap.docs.map((d) {
+          final data = d.data();
+          return VaultQuiz(
+            topic: (data['topic'] ?? 'Pharmacy') as String,
+            question: (data['question'] ?? '') as String,
+            options: List<String>.from(data['options'] ?? ['A', 'B', 'C', 'D']),
+            correctIndex: (data['correctIndex'] ?? 0) as int,
+            explanation: (data['explanation'] ?? '') as String,
+          );
+        }).toList();
+        if (mounted) {
+          setState(() => _quizzes = [...cloudQuizzes, ...base]);
+        }
+      }, onError: (_) {});
+    } catch (_) {}
+  }
+
+  void _listenToUserDoc(String uid) {
+    _userSub?.cancel();
+    if (uid.isEmpty) return;
+    try {
+      _userSub = FirebaseFirestore.instance.collection('users').doc(uid).snapshots().listen((snap) {
+        if (!snap.exists || !mounted) return;
+        final data = snap.data()!;
+        setState(() {
+          if (data['coins'] is int) _coins = data['coins'] as int;
+          if (data['unlockedNoteIds'] is List) {
+            _unlockedIds = List<String>.from(data['unlockedNoteIds']).toSet();
+          }
+          if (data['name'] is String && (data['name'] as String).isNotEmpty) {
+            _userName = data['name'] as String;
+          }
+        });
+      }, onError: (_) {});
+    } catch (_) {}
   }
 
   List<VaultNote> _buildInitialNotes() {
@@ -428,6 +540,7 @@ class _AppRootState extends State<AppRoot> {
         _unlockedIds = (prefs.getStringList('pv_unlocked') ?? []).toSet();
         _offlineIds = (prefs.getStringList('pv_offline') ?? []).toSet();
       });
+      _listenToUserDoc(_userUid);
     }
   }
 
@@ -464,11 +577,13 @@ class _AppRootState extends State<AppRoot> {
       _isAdmin = cleanEmail == adminEmail;
       _tabIndex = 0;
     });
+    _listenToUserDoc(uid);
     await _saveSession();
   }
 
   Future<void> _logout() async {
     playTapFeedback();
+    _userSub?.cancel();
     try {
       await FirebaseAuth.instance.signOut();
     } catch (_) {}
@@ -477,6 +592,7 @@ class _AppRootState extends State<AppRoot> {
       _isAdmin = false;
       _tabIndex = 0;
     });
+    _listenToUserDoc(uid);
     await _saveSession();
   }
 
@@ -633,6 +749,7 @@ class _AppRootState extends State<AppRoot> {
                 'subject': note.subject,
                 'unit': note.unit,
                 'title': note.title,
+                'summary': note.summary,
                 'priceInr': note.priceInr,
                 'coinCost': note.coinCost,
                 'pdfFileName': note.pdfFileName,
@@ -1882,8 +1999,10 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
   List<_Particle> _particles = [];
   RewardedAd? _rewardedAd;
 
-  int _cooldownLeft = 0;
-  Timer? _cooldownTimer;
+  int _adsInSession = 0;
+  static const int _maxAdsPerSession = 12;
+  int _freezeLeft = 0;
+  Timer? _freezeTimer;
 
   void _loadAdMobRewardedAd() {
     try {
@@ -1902,24 +2021,25 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
     } catch (_) {}
   }
 
-  void _start40sCooldown() {
-    _cooldownTimer?.cancel();
-    setState(() => _cooldownLeft = 40);
-    _cooldownTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+  void _start3MinFreeze() {
+    _freezeTimer?.cancel();
+    setState(() => _freezeLeft = 180);
+    _freezeTimer = Timer.periodic(const Duration(seconds: 1), (t) {
       if (!mounted) {
         t.cancel();
         return;
       }
-      if (_cooldownLeft <= 1) {
+      if (_freezeLeft <= 1) {
         t.cancel();
         setState(() {
-          _cooldownLeft = 0;
+          _freezeLeft = 0;
+          _adsInSession = 0;
           _idx = (_idx + 1) % widget.quizzes.length;
           _selected = null;
           _submitted = false;
         });
       } else {
-        setState(() => _cooldownLeft--);
+        setState(() => _freezeLeft--);
       }
     });
   }
@@ -1939,15 +2059,16 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
 
   @override
   void dispose() {
-    _cooldownTimer?.cancel();
+    _freezeTimer?.cancel();
     _fwController.dispose();
     _rewardedAd?.dispose();
     super.dispose();
   }
 
   void _launchFireworks() {
+    playWinSound();
     final rng = math.Random();
-    final colors = [AppColors.amber, AppColors.emerald, AppColors.tealBright, AppColors.crimson, Colors.purpleAccent, Colors.lightBlueAccent];
+    final colors = [AppColors.amber, AppColors.emerald, AppColors.tealBright, AppColors.crimson, Colors.lightBlueAccent];
     _particles = List.generate(55, (_) {
       final angle = rng.nextDouble() * math.pi * 2;
       final speed = 0.4 + rng.nextDouble() * 1.1;
@@ -1965,14 +2086,13 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
   }
 
   void _answer(int optIdx) {
-    if (_submitted || _cooldownLeft > 0) return;
+    if (_submitted || _freezeLeft > 0) return;
     playTapFeedback();
     setState(() {
       _selected = optIdx;
       _submitted = true;
     });
     if (optIdx == widget.quizzes[_idx].correctIndex) {
-      HapticFeedback.heavyImpact();
       _launchFireworks();
     }
   }
@@ -1984,18 +2104,17 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
           backgroundColor: AppColors.navy,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-          title: const Text('Correct Answer! 🎉', style: TextStyle(color: AppColors.amber, fontWeight: FontWeight.w800)),
-          content: const Text(
-            'Watch the Rewarded Ad to earn +10 Coins. (Coins are added only after completing the ad.)',
-            style: TextStyle(color: Colors.white70, fontSize: 13),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Text('Correct Answer!', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800)),
+          content: Text(
+            'Watch the Rewarded Ad to earn +10 Coins (${_adsInSession + 1}/$_maxAdsPerSession in this session).',
+            style: const TextStyle(color: Colors.white70, fontSize: 13),
           ),
           actions: [
             FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: AppColors.amber, foregroundColor: AppColors.navy),
+              style: FilledButton.styleFrom(backgroundColor: AppColors.tealBright, foregroundColor: Colors.white),
               onPressed: () {
                 Navigator.pop(ctx);
-                _start40sCooldown();
                 final ad = _rewardedAd!;
                 _rewardedAd = null;
                 ad.fullScreenContentCallback = FullScreenContentCallback(
@@ -2010,6 +2129,10 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                 );
                 ad.show(onUserEarnedReward: (_, __) {
                   widget.onEarnCoins(10);
+                  setState(() => _adsInSession++);
+                  if (_adsInSession >= _maxAdsPerSession) {
+                    _start3MinFreeze();
+                  }
                 });
               },
               child: const Text('Watch Ad & Claim +10 Coins'),
@@ -2020,7 +2143,6 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
       return;
     }
 
-    // No free coins if AdMob ad hasn't loaded yet — prompt to reload ad
     _loadAdMobRewardedAd();
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2032,10 +2154,17 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
     }
   }
 
+  String _formatTime(int secs) {
+    final m = (secs ~/ 60).toString().padLeft(2, '0');
+    final s = (secs % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
   @override
   Widget build(BuildContext context) {
     final q = widget.quizzes[_idx];
     final letters = ['A', 'B', 'C', 'D'];
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Stack(
       children: [
@@ -2046,9 +2175,9 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
               padding: const EdgeInsets.all(16),
               margin: const EdgeInsets.only(bottom: 14),
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(20),
-                gradient: const LinearGradient(colors: [AppColors.navy, AppColors.teal]),
-                boxShadow: [BoxShadow(color: AppColors.teal.withOpacity(0.35), blurRadius: 14, offset: const Offset(0, 6))],
+                borderRadius: BorderRadius.circular(18),
+                color: AppColors.navy,
+                border: Border.all(color: AppColors.teal.withOpacity(0.5)),
               ),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -2056,41 +2185,45 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('PHARMACY QUIZ ZONE', style: TextStyle(color: AppColors.amber, fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 1)),
+                      const Text('PHARMACY QUIZ ZONE', style: TextStyle(color: Color(0xFF5EEAD4), fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 1)),
                       const SizedBox(height: 4),
                       Text(q.topic, style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800)),
                       const SizedBox(height: 2),
                       Text(
-                        _cooldownLeft > 0
-                            ? 'Come back in ${_cooldownLeft}s (Cooldown Active)'
-                            : (_rewardedAd != null ? 'Ad Ready • Win +10 Coins' : 'Loading AdMob Ad...'),
-                        style: const TextStyle(color: Color(0xFF99F6E4), fontSize: 11),
+                        _freezeLeft > 0
+                            ? 'Session Break: ${_formatTime(_freezeLeft)}'
+                            : 'Ads Watched: $_adsInSession/$_maxAdsPerSession • +10 Coins/Ad',
+                        style: const TextStyle(color: Colors.white70, fontSize: 11),
                       ),
                     ],
                   ),
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: BoxDecoration(color: Colors.white12, borderRadius: BorderRadius.circular(14)),
+                    decoration: BoxDecoration(color: AppColors.teal.withOpacity(0.35), borderRadius: BorderRadius.circular(12)),
                     child: Text('Q${_idx + 1}/${widget.quizzes.length}', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800)),
                   ),
                 ],
               ),
             ),
-            if (_cooldownLeft > 0)
+            if (_freezeLeft > 0)
               Container(
                 padding: const EdgeInsets.all(24),
-                decoration: card3DDecoration(context, accent: AppColors.amber),
+                decoration: BoxDecoration(
+                  color: isDark ? AppColors.darkCard : Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: AppColors.teal.withOpacity(0.3)),
+                ),
                 child: Column(
                   children: [
-                    const Icon(Icons.timer_rounded, size: 48, color: AppColors.amber),
+                    const Icon(Icons.hourglass_bottom_rounded, size: 48, color: AppColors.teal),
                     const SizedBox(height: 12),
                     Text(
-                      'Next Question in $_cooldownLeft sec',
-                      style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                      'Quiz Frozen: ${_formatTime(_freezeLeft)}',
+                      style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
                     ),
                     const SizedBox(height: 6),
                     const Text(
-                      'Please wait while the 40-second AdMob cooldown completes.',
+                      'You completed 12 Rewarded Ads in this session! Please wait 3 minutes before starting the next set.',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 12, color: Colors.grey),
                     ),
@@ -2100,21 +2233,26 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
             else
               Container(
                 padding: const EdgeInsets.all(18),
-                decoration: card3DDecoration(context, accent: AppColors.teal),
+                decoration: BoxDecoration(
+                  color: isDark ? AppColors.darkCard : Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: isDark ? AppColors.navyCard : const Color(0xFFE2E8F0)),
+                  boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.05), blurRadius: 12, offset: const Offset(0, 4))],
+                ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text(q.question, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, height: 1.35)),
+                    Text(q.question, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, height: 1.4)),
                     const SizedBox(height: 16),
                     ...List.generate(q.options.length, (i) {
-                      Color border = AppColors.teal.withOpacity(0.28);
+                      Color border = isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1);
                       Color? bg;
                       if (_submitted) {
                         if (i == q.correctIndex) {
-                          bg = AppColors.emerald.withOpacity(0.18);
+                          bg = AppColors.emerald.withOpacity(0.14);
                           border = AppColors.emerald;
                         } else if (i == _selected) {
-                          bg = AppColors.crimson.withOpacity(0.18);
+                          bg = AppColors.crimson.withOpacity(0.14);
                           border = AppColors.crimson;
                         }
                       }
@@ -2122,23 +2260,23 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                         margin: const EdgeInsets.only(bottom: 10),
                         child: InkWell(
                           onTap: _submitted ? null : () => _answer(i),
-                          borderRadius: BorderRadius.circular(14),
+                          borderRadius: BorderRadius.circular(12),
                           child: Container(
                             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
                             decoration: BoxDecoration(
                               color: bg,
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: border, width: 1.4),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: border, width: 1.3),
                             ),
                             child: Row(
                               children: [
                                 CircleAvatar(
                                   radius: 13,
-                                  backgroundColor: AppColors.teal.withOpacity(0.15),
+                                  backgroundColor: AppColors.teal.withOpacity(0.12),
                                   child: Text(letters[i % 4], style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: AppColors.teal)),
                                 ),
                                 const SizedBox(width: 12),
-                                Expanded(child: Text(q.options[i], style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600))),
+                                Expanded(child: Text(q.options[i], style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500))),
                                 if (_submitted && i == q.correctIndex)
                                   const Icon(Icons.check_circle, color: AppColors.emerald, size: 20),
                               ],
@@ -2152,7 +2290,7 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: AppColors.teal.withOpacity(0.08),
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(10),
                         ),
                         child: Text(q.explanation, style: const TextStyle(fontSize: 12, height: 1.4)),
                       ),
@@ -2161,7 +2299,7 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                         style: FilledButton.styleFrom(
                           backgroundColor: AppColors.teal,
                           padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                         ),
                         onPressed: () {
                           playTapFeedback();
@@ -2171,7 +2309,7 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                             _submitted = false;
                           });
                         },
-                        child: const Text('Next Question →', style: TextStyle(fontWeight: FontWeight.w800)),
+                        child: const Text('Next Question →', style: TextStyle(fontWeight: FontWeight.w700)),
                       ),
                     ],
                   ],
@@ -2330,9 +2468,10 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
       children: [
         SegmentedButton<String>(
           segments: const [
-            ButtonSegment(value: 'note', label: Text('Note PDF')),
-            ButtonSegment(value: 'paper', label: Text('Old Paper')),
-            ButtonSegment(value: 'quiz', label: Text('Add Quiz')),
+            ButtonSegment(value: 'note', label: Text('Note')),
+            ButtonSegment(value: 'paper', label: Text('Paper')),
+            ButtonSegment(value: 'quiz', label: Text('Quiz')),
+            ButtonSegment(value: 'users', label: Text('Users')),
           ],
           selected: {_mode},
           onSelectionChanged: (s) {
@@ -2341,7 +2480,50 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
           },
         ),
         const SizedBox(height: 16),
-        if (_mode != 'quiz') ...[
+        if (_mode == 'users') ...[
+          StreamBuilder<QuerySnapshot>(
+            stream: FirebaseFirestore.instance.collection('users').snapshots(),
+            builder: (context, snap) {
+              if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+              final docs = snap.data!.docs;
+              if (docs.isEmpty) return const Text('No registered users in Firestore yet.');
+              return Column(
+                children: docs.map((doc) {
+                  final d = doc.data() as Map<String, dynamic>;
+                  final uName = (d['name'] ?? 'Student') as String;
+                  final uEmail = (d['email'] ?? '') as String;
+                  final uCoins = (d['coins'] ?? 0) as int;
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    decoration: card3DDecoration(context, accent: AppColors.teal),
+                    child: ListTile(
+                      title: Text(uName, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                      subtitle: Text('$uEmail • $uCoins Coins', style: const TextStyle(fontSize: 12)),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            icon: const Icon(Icons.remove_circle_outline, color: AppColors.crimson),
+                            onPressed: () {
+                              final next = (uCoins - 50).clamp(0, 999999);
+                              FirebaseFirestore.instance.collection('users').doc(doc.id).update({'coins': next});
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.add_circle_outline, color: AppColors.emerald),
+                            onPressed: () {
+                              FirebaseFirestore.instance.collection('users').doc(doc.id).update({'coins': uCoins + 50});
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }).toList(),
+              );
+            },
+          ),
+        ] else if (_mode != 'quiz') ...[
           DropdownButtonFormField<int>(
             value: _sem,
             decoration: const InputDecoration(labelText: 'Semester (1–8)', border: OutlineInputBorder()),
@@ -2416,7 +2598,13 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> {
                   final ref = FirebaseStorage.instance.ref('pharmavault_pdfs/$noteId.pdf');
                   await ref.putFile(File(_pickedPdfLocalPath!));
                   cloudUrl = await ref.getDownloadURL();
-                } catch (_) {}
+                } catch (e) {
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Enable Firebase Storage in Console to sync PDF to all devices ($e)')),
+                    );
+                  }
+                }
               }
               final price = int.tryParse(_priceCtrl.text) ?? 150;
               final coins = int.tryParse(_coinCtrl.text) ?? 500;
