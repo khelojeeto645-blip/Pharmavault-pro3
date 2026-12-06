@@ -964,7 +964,24 @@ class _HomeHubScreenState extends State<HomeHubScreen> {
       'currency': 'INR',
       'name': AppConfig.appName,
       'description': note.title,
-      'prefill': {'email': widget.userEmail},
+      'prefill': {
+        'email': widget.userEmail,
+        'contact': '9000000000',
+      },
+      'config': {
+        'display': {
+          'blocks': {
+            'upi': {
+              'name': 'Pay via UPI / QR Code',
+              'instruments': [
+                {'method': 'upi'}
+              ],
+            }
+          },
+          'sequence': ['block.upi'],
+          'preferences': {'show_default_blocks': true},
+        }
+      },
     };
     try {
       _razorpay.open(options);
@@ -1706,7 +1723,7 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
   void _triggerRewardedQuizAd() {
     final now = DateTime.now();
     final canShowAdMob = _rewardedAd != null &&
-        (_lastAdShownAt == null || now.difference(_lastAdShownAt!).inSeconds >= 45);
+        (_lastAdShownAt == null || now.difference(_lastAdShownAt!).inSeconds >= 90);
 
     if (canShowAdMob) {
       showDialog(
@@ -1820,46 +1837,112 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
   @override
   Widget build(BuildContext context) {
     final q = widget.quizzes[_idx];
+    final letters = ['A', 'B', 'C', 'D'];
+    final secsSinceAd = _lastAdShownAt == null ? 999 : DateTime.now().difference(_lastAdShownAt!).inSeconds;
+    final adCooldownLeft = (90 - secsSinceAd).clamp(0, 90);
+
     return Stack(
       children: [
         ListView(
           padding: const EdgeInsets.all(16),
           children: [
             Container(
+              padding: const EdgeInsets.all(16),
+              margin: const EdgeInsets.only(bottom: 14),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(20),
+                gradient: const LinearGradient(colors: [AppColors.navy, AppColors.teal]),
+                boxShadow: [BoxShadow(color: AppColors.teal.withOpacity(0.35), blurRadius: 14, offset: const Offset(0, 6))],
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('PHARMACY QUIZ ZONE', style: TextStyle(color: AppColors.amber, fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 1)),
+                      const SizedBox(height: 4),
+                      Text(q.topic, style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800)),
+                      const SizedBox(height: 2),
+                      Text(
+                        adCooldownLeft > 0 ? 'Ad Protection: ${adCooldownLeft}s cooldown' : 'Rewarded Ad Ready (+10 Coins)',
+                        style: const TextStyle(color: Color(0xFF99F6E4), fontSize: 11),
+                      ),
+                    ],
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    decoration: BoxDecoration(color: Colors.white12, borderRadius: BorderRadius.circular(14)),
+                    child: Text('Q${_idx + 1}/${widget.quizzes.length}', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800)),
+                  ),
+                ],
+              ),
+            ),
+            Container(
               padding: const EdgeInsets.all(18),
               decoration: card3DDecoration(context, accent: AppColors.teal),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text('${q.topic} • Q${_idx + 1}/${widget.quizzes.length}', style: const TextStyle(color: AppColors.teal, fontWeight: FontWeight.w800, fontSize: 12)),
-                  const SizedBox(height: 10),
-                  Text(q.question, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                  Text(q.question, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, height: 1.35)),
                   const SizedBox(height: 16),
                   ...List.generate(q.options.length, (i) {
+                    Color border = AppColors.teal.withOpacity(0.28);
                     Color? bg;
                     if (_submitted) {
-                      if (i == q.correctIndex) bg = AppColors.emerald.withOpacity(0.22);
-                      else if (i == _selected) bg = AppColors.crimson.withOpacity(0.22);
+                      if (i == q.correctIndex) {
+                        bg = AppColors.emerald.withOpacity(0.18);
+                        border = AppColors.emerald;
+                      } else if (i == _selected) {
+                        bg = AppColors.crimson.withOpacity(0.18);
+                        border = AppColors.crimson;
+                      }
                     }
                     return Container(
                       margin: const EdgeInsets.only(bottom: 10),
-                      child: OutlinedButton(
-                        style: OutlinedButton.styleFrom(
-                          backgroundColor: bg,
-                          padding: const EdgeInsets.all(14),
-                          alignment: Alignment.centerLeft,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      child: InkWell(
+                        onTap: _submitted ? null : () => _answer(i),
+                        borderRadius: BorderRadius.circular(14),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                          decoration: BoxDecoration(
+                            color: bg,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: border, width: 1.4),
+                          ),
+                          child: Row(
+                            children: [
+                              CircleAvatar(
+                                radius: 13,
+                                backgroundColor: AppColors.teal.withOpacity(0.15),
+                                child: Text(letters[i % 4], style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: AppColors.teal)),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(child: Text(q.options[i], style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600))),
+                              if (_submitted && i == q.correctIndex)
+                                const Icon(Icons.check_circle, color: AppColors.emerald, size: 20),
+                            ],
+                          ),
                         ),
-                        onPressed: _submitted ? null : () => _answer(i),
-                        child: Text(q.options[i]),
                       ),
                     );
                   }),
                   if (_submitted) ...[
-                    Text(q.explanation, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.teal.withOpacity(0.08),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(q.explanation, style: const TextStyle(fontSize: 12, height: 1.4)),
+                    ),
                     const SizedBox(height: 12),
                     FilledButton(
-                      style: FilledButton.styleFrom(backgroundColor: AppColors.teal),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppColors.teal,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
                       onPressed: () {
                         playTapFeedback();
                         setState(() {
@@ -1868,7 +1951,7 @@ class _QuizZoneScreenState extends State<QuizZoneScreen> with SingleTickerProvid
                           _submitted = false;
                         });
                       },
-                      child: const Text('Next Question →'),
+                      child: const Text('Next Question →', style: TextStyle(fontWeight: FontWeight.w800)),
                     ),
                   ],
                 ],
